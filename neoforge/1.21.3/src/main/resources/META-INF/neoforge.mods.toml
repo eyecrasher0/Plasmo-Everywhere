@@ -15,7 +15,7 @@ config="plasmo_everywhere.mixins.json"
 [[dependencies.plasmo_everywhere]]
 modId="neoforge"
 type="required"
-versionRange="[21.3.100]"
+versionRange="[21.3,)"
 ordering="NONE"
 side="CLIENT"
 [[dependencies.plasmo_everywhere]]
