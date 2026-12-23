@@ -47,5 +47,9 @@
   "plasmo_everywhere.path.reason.disabled": "direct connections are off",
   "plasmo_everywhere.path.reason.no-address": "the player's network shares no address",
   "plasmo_everywhere.path.reason.strict-nat": "your router changes ports for every connection",
-  "plasmo_everywhere.path.reason.no-reply": "the player's network does not answer directly"
+  "plasmo_everywhere.path.reason.no-reply": "the player's network does not answer directly",
+  "plasmo_everywhere.status.nodeless": "Voice nodes unreachable · connecting players directly",
+  "plasmo_everywhere.status.isolated": "Neither voice nodes nor backup services are reachable",
+  "plasmo_everywhere.paths.mixed": "Direct: %s · Relay: %s · Not connected: %s",
+  "plasmo_everywhere.path.none": "%s: no voice yet, %s"
 }

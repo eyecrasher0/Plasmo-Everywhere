@@ -32,7 +32,7 @@ public final class NetworkDirectory {
         public Route(URI control,List<Probe> probes,List<Node> nodes) { this(control,probes,nodes,null); }
         public Route(URI control,List<Probe> probes) { this(control,probes,List.of()); }
         public Route {
-            requireSecure(control, "/voice");probes=List.copyOf(probes);nodes=List.copyOf(nodes);
+            if(!VoiceClient.NODELESS.equals(control))requireSecure(control, "/voice");probes=List.copyOf(probes);nodes=List.copyOf(nodes);
             if(probes.size()>4 || nodes.size()>16 || nodes.stream().map(Node::id).distinct().count()!=nodes.size()
                     || nodes.stream().map(Node::control).distinct().count()!=nodes.size())throw new IllegalArgumentException("Node list");
             if(!ReleaseVersion.valid(latest))latest=null;

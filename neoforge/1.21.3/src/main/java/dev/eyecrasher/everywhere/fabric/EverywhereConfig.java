@@ -7,13 +7,15 @@ import java.nio.file.*;
 import java.util.*;
 
 final class EverywhereConfig {
-    static final String DEFAULT_DIRECTORY = "https://79.76.120.82/route";
+    static final String DEFAULT_DIRECTORY = "https://158.178.153.219/route";
+    /** Defaults saved by beta.3 and older; that server no longer exists. */
+    private static final String RETIRED_DIRECTORY = "https://79.76.120.82/route";
     boolean enabled = true;
     boolean direct = true;
     boolean udp = true;
-    String relay = "wss://79.76.120.82/voice";
+    String relay = "wss://158.178.153.219/voice";
     String directory = DEFAULT_DIRECTORY;
-    List<String> backupDirectories = List.of("https://158.179.207.22/route");
+    List<String> backupDirectories = List.of("https://134.98.140.201/route", "https://141.148.239.42/route", "https://158.179.207.22/route");
     private static Path path() { return FMLPaths.CONFIGDIR.get().resolve("plasmo-everywhere.json"); }
     static EverywhereConfig load() {
         try {
@@ -21,6 +23,11 @@ final class EverywhereConfig {
                 if (Files.size(path()) > 8192) throw new IllegalArgumentException("Config too large");
                 EverywhereConfig config = Wire.GSON.fromJson(Files.readString(path()), EverywhereConfig.class);
                 if (config == null || config.relay == null) throw new IllegalArgumentException("Config empty");
+                if (RETIRED_DIRECTORY.equals(config.directory)) {
+                    EverywhereConfig current = new EverywhereConfig();
+                    config.directory = current.directory; config.relay = current.relay; config.backupDirectories = current.backupDirectories;
+                    config.save();
+                }
                 return config;
             }
         } catch (Exception e) { EverywhereMod.LOG.warn("Cannot read Everywhere config; using defaults"); }

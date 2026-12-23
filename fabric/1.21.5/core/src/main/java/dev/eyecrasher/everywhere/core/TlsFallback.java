@@ -47,6 +47,16 @@ final class TlsFallback implements AutoCloseable {
         };
         return run(target, () -> operation.apply(ordinary), operation);
     }
+    /** A public third-party service: no project header, optional WebSocket subprotocol. */
+    CompletableFuture<WebSocket> connect(URI target, String subprotocol, WebSocket.Listener listener) {
+        Function<HttpClient, CompletableFuture<WebSocket>> operation = client -> {
+            var builder = client.newWebSocketBuilder();
+            if (subprotocol != null) builder.subprotocols(subprotocol);
+            ordinary.connectTimeout().ifPresent(builder::connectTimeout);
+            return builder.buildAsync(target, listener);
+        };
+        return run(target, () -> operation.apply(ordinary), operation);
+    }
     private <T> CompletableFuture<T> run(URI target, Supplier<CompletableFuture<T>> first,
                                          Function<HttpClient, CompletableFuture<T>> second) {
         long initialStarted = System.nanoTime();

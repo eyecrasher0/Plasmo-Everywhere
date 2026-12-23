@@ -47,5 +47,9 @@
   "plasmo_everywhere.path.reason.disabled": "прямые соединения выключены",
   "plasmo_everywhere.path.reason.no-address": "сеть игрока не сообщила адрес",
   "plasmo_everywhere.path.reason.strict-nat": "ваш роутер меняет порт для каждого соединения",
-  "plasmo_everywhere.path.reason.no-reply": "сеть игрока не отвечает напрямую"
+  "plasmo_everywhere.path.reason.no-reply": "сеть игрока не отвечает напрямую",
+  "plasmo_everywhere.status.nodeless": "Голосовые узлы недоступны · работаем напрямую между игроками",
+  "plasmo_everywhere.status.isolated": "Нет связи ни с узлами, ни с запасными сервисами",
+  "plasmo_everywhere.paths.mixed": "Напрямую: %s · Через узел: %s · Без связи: %s",
+  "plasmo_everywhere.path.none": "%s: голоса пока нет, %s"
 }

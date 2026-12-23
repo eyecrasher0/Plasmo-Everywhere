@@ -21,4 +21,5 @@ public final class TestRelays {
     static RelayServer create(String host,int port,String udpHost,int udpPort,SSLContext tls,boolean proxy,int capacity,int reserve,RelayServer.AccountVerifier verifier) throws Exception {
         return new RelayServer(host,port,udpHost,udpPort,tls,proxy,capacity,reserve,verifier,TestClients.TRANSPORT_ONLY);
     }
+    public static void boards(RelayServer relay,java.util.List<java.net.URI> services) { relay.enableBoards(services); }
 }

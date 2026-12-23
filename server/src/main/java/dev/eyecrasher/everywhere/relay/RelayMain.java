@@ -29,6 +29,10 @@ public final class RelayMain {
             if(!options.containsKey("federation-key-file"))throw new IllegalArgumentException("Federation key file required");
             relay.enableFederation(Federation.Config.read(Path.of(options.get("federation-config")),Path.of(options.get("federation-key-file"))));
         }
+        String boards=options.getOrDefault("public-boards",System.getenv("EVERYWHERE_PUBLIC_BOARDS"));
+        if("true".equals(boards))relay.enableBoards(dev.eyecrasher.everywhere.core.MessageBoard.PUBLIC);
+        else if(boards!=null && !boards.isBlank() && !boards.equals("false"))
+            relay.enableBoards(Arrays.stream(boards.split(",")).map(URI::create).toList());
         String directoryKey=null;
         if(options.containsKey("directory-key-file")) {
             Path keyFile=Path.of(options.get("directory-key-file"));

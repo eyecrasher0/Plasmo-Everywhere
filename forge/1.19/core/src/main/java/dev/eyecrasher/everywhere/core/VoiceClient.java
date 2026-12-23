@@ -83,6 +83,18 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                                 CompletableFuture<IdentityPolicy.Decision> decision) {}
     private final Map<UUID,PeerIdentity> peerIdentities=new HashMap<>();
     private JsonArray latestPeers=new JsonArray();
+    /** A connection without any voice node: introductions through public services, voice only directly. */
+    public static final URI NODELESS=URI.create("p2p://public/voice");
+    private static final List<InetSocketAddress> PUBLIC_STUN=List.of(InetSocketAddress.createUnresolved("stun.l.google.com",19302),
+            InetSocketAddress.createUnresolved("stun.cloudflare.com",3478),InetSocketAddress.createUnresolved("stun.nextcloud.com",3478),
+            InetSocketAddress.createUnresolved("stun.sipgate.net",3478));
+    private final boolean nodeless;
+    private volatile Rendezvous rendezvous;
+    private List<URI> boardServices=MessageBoard.PUBLIC;
+    private volatile List<MessageBoard> boards=List.of();
+    private volatile boolean nodeBoard;
+    private volatile JsonArray fullCandidates=new JsonArray(),fullTcp=new JsonArray();
+    private long lastRendezvous;
     private volatile long ownIdentityExpires=Long.MAX_VALUE;
     private JsonObject ownIdentityProof;
     private final DatagramSocket udp;
@@ -144,6 +156,8 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         final boolean verified,attested;
         final long identityExpires;
         boolean counted;
+        /** Found through public services: no node can carry audio to this player. */
+        volatile boolean directOnly;
         final PeerCrypto crypto;
         final RateLimit receive = new RateLimit(65, 100);
         final RateLimit control = new RateLimit(20, 32);
@@ -202,7 +216,8 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     VoiceClient(URI uri, SSLContext tls, Identity identity, boolean directEnabled, boolean udpEnabled,
                 Authenticator authenticator, Listener listener, List<NetworkDirectory.Probe> discovery, DatagramSocket socket, Resumption previous,boolean automaticRoutes,
                 ConnectionTrace trace,IdentityPolicy identityPolicy) throws Exception {
-        if (!uri.getScheme().equals("wss") && !(uri.getScheme().equals("ws") && uri.getHost().equals("127.0.0.1")))
+        nodeless=uri.getScheme().equals("p2p");
+        if (!nodeless && !uri.getScheme().equals("wss") && !(uri.getScheme().equals("ws") && uri.getHost().equals("127.0.0.1")))
             throw new IllegalArgumentException("TLS is required outside loopback");
         this.uri = uri; this.identity = identity; this.listener = listener; this.authenticator = authenticator;
         this.identityPolicy=Objects.requireNonNull(identityPolicy);
@@ -235,7 +250,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 .flag(Field.DIRECT_ENABLED,directEnabled).flag(Field.UDP_ENABLED,udpEnabled)
                 .endpoint(Field.LOCAL,udp==null?null:(InetSocketAddress)udp.getLocalSocketAddress()));
         trace.recordForAttempt(traceAttempt, "CONTROL_CONNECT", "START", -1, null, -1);
-        tlsFallback.connect(uri, this)
+        (nodeless ? CompletableFuture.supplyAsync(this::openNodeless,clock) : tlsFallback.connect(uri, this))
                 .whenComplete((socket, error) -> {
                     if (error != null) fail("Cannot connect to voice service", error);
                     else if (ended.get()) socket.abort();
@@ -243,9 +258,63 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         if (udp != null) daemon(this::readUdp, "everywhere-udp").start();
         clock.scheduleAtFixedRate(this::tick, 50, 50, TimeUnit.MILLISECONDS);
         // Two bounded TLS attempts plus the voice handshake; plain loopback tests keep their old deadline.
-        clock.schedule(() -> { if (!ready) fail("Voice handshake timed out"); }, uri.getScheme().equals("wss") ? 25 : 15, TimeUnit.SECONDS);
+        clock.schedule(() -> { if (!ready) fail("Voice handshake timed out"); }, uri.getScheme().equals("ws") ? 15 : 25, TimeUnit.SECONDS);
         return connected;
     }
+    public boolean nodeless() { return nodeless; }
+    /** At least one public service is reachable; meaningful only without a node. */
+    public boolean publicServiceReady() { return boards.stream().anyMatch(MessageBoard::ready); }
+    void boardServices(List<URI> services) { boardServices=List.copyOf(services); }
+    /** Plays the node's side of the handshake locally, so login and identity rules stay exactly the same. */
+    private WebSocket openNodeless() {
+        WebSocket local=new NodelessSocket(message -> {
+            if(message.has("type") && message.get("type").getAsString().equals("join"))clock.execute(() -> {
+                try {
+                    JsonObject j=Wire.message("welcome");j.addProperty("session",announcedSession.toString());j.addProperty("udpKey",Wire.base64(Wire.random(32)));
+                    j.addProperty("udpPort",1);j.addProperty("verified",message.has("identityProof"));j.addProperty("candidates",true);
+                    j.addProperty("transports",1);j.addProperty("presence",1);j.addProperty("identity",1);control(j);
+                } catch(Exception error) { fail("Invalid voice service message",error); }
+            });
+        });
+        onOpen(local);
+        clock.execute(() -> {
+            try {
+                JsonObject j=Wire.message("challenge");j.addProperty("protocol",1);j.addProperty("challenge",HexFormat.of().formatHex(Wire.random(20)));
+                j.addProperty("authentication",AuthenticationContext.VERSION);j.addProperty("session",UUID.randomUUID().toString());control(j);
+            } catch(Exception error) { fail("Invalid voice service message",error); }
+        });
+        return local;
+    }
+    private void startRendezvous(boolean throughNode) {
+        nodeBoard=throughNode;
+        if(!directEnabled || !nodeless && !throughNode)return;
+        rendezvous=new Rendezvous(new Rendezvous.Host() {
+            public void post(String topic,byte[] data) {
+                if(nodeBoard) {
+                    JsonObject j=Wire.message("post");j.addProperty("topic",topic);j.addProperty("data",Wire.base64(data));send(j);
+                } else for(MessageBoard board:boards)board.publish(topic,data);
+            }
+            public void topics(Set<String> topics) {
+                if(nodeBoard) {
+                    JsonObject j=Wire.message("topics");JsonArray list=new JsonArray();topics.forEach(list::add);j.add("topics",list);send(j);
+                } else for(MessageBoard board:boards)board.subscribe(topics);
+            }
+            public void identity(JsonObject message) { synchronized(VoiceClient.this) { if(!ended.get())try { acceptIdentity(message); } catch(IllegalArgumentException ignored) {} } }
+            public boolean allowed(UUID id) { return peers.containsKey(id); }
+            public boolean direct(UUID id) { Peer peer=peers.get(id);return peer!=null && directReady(peer,System.nanoTime()); }
+            public boolean known(UUID player) {
+                // Called with the rendezvous lock held: read only the volatile view, never take our own lock here.
+                return nodePlayers.contains(player);
+            }
+            public void changed() { clock.execute(() -> { synchronized(VoiceClient.this) { if(!ended.get())updatePeers(); } }); }
+        },keys,session,identity,ownIdentityProof);
+        if(nodeless) {
+            List<MessageBoard> opened=new ArrayList<>();
+            for(URI service:boardServices)opened.add(MessageBoard.open(service,http,clock,(topic,data) -> { Rendezvous current=rendezvous;if(current!=null)current.receive(topic,data); }));
+            boards=List.copyOf(opened);
+        }
+    }
+    private volatile Set<UUID> nodePlayers=Set.of();
     public boolean isReady() { return ready && !ended.get(); }
     public boolean hasUdp() { return udp != null && !udp.isClosed() && boundAt != 0 && System.nanoTime() - boundAt < TimeUnit.SECONDS.toNanos(6); }
     public UUID sessionId() { return session; }
@@ -279,7 +348,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
             peer.hostTcp.forEach((endpoint,at) -> { if(now-at>=0 && now-at<TimeUnit.SECONDS.toNanos(30))endpoints.add(endpoint); });
             boolean tcpReady=tcpStats!=null && tcpStats.ready();
             String route=direct!=null && udp!=null && !udp.isClosed()?(HostNetworks.privateAddress(direct.getAddress())?"LAN":"direct-UDP")
-                    :tcpReady?"direct-TCP":hasUdp()?"VPS-UDP":"VPS-WSS";
+                    :tcpReady?"direct-TCP":peer.directOnly?"none":hasUdp()?"VPS-UDP":"VPS-WSS";
             String tcpState=!directEnabled?"disabled":!peer.transports?"not-negotiated"
                     :currentTcp==null || currentTcp.isClosed()?"listener-unavailable":tcpReady?"ready"
                     :tcpStats.connecting()?"connecting":endpoints.isEmpty()?"no-candidates"
@@ -305,7 +374,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         return List.copyOf(result);
     }
     static String reason(PeerDiagnostics peer,boolean directEnabled,boolean mappingVaries,long ageNanos) {
-        if(!peer.route().startsWith("VPS"))return "";
+        if(!peer.route().startsWith("VPS") && !peer.route().equals("none"))return "";
         if(!directEnabled)return "disabled";
         if(ageNanos<TimeUnit.SECONDS.toNanos(12))return "checking";
         if(peer.candidates()==0 && peer.tcpCandidates()==0)return "no-address";
@@ -331,7 +400,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         boolean publish;
         synchronized(this) {
             boolean changed=!next.equals(nearby),withdrawn=presence!=null && observations==null;
-            presence=observations;nearby=next;
+            presence=observations;nearby=next;Rendezvous introductions=rendezvous;if(introductions!=null)introductions.presence(observations);
             long age=System.nanoTime()-lastPresencePublished;
             boolean refresh=presenceExtension && observations!=null && (lastPublishedPresence==null
                     || age>=TimeUnit.SECONDS.toNanos(3) || age>=TimeUnit.SECONDS.toNanos(1) && !observations.samePositions(lastPublishedPresence));
@@ -381,6 +450,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         } else {
             // Reuse the encrypted frame when a local UDP send fails. Its replay protection
             // also prevents duplicate playback if a transport fails after handing it off.
+            if(peer.directOnly)return;
             boolean accepted=!audio.end && hasUdp() && relayUdp(Wire.ROUTE,bytes);
             if(!accepted)accepted=sendBinary(bytes);
             if(!audio.end && accepted)relayedVoice.incrementAndGet();
@@ -472,7 +542,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 int port = j.get("udpPort").getAsInt();
                 if (port < 1 || port > 65535) throw new IllegalArgumentException("UDP port");
                 // The hostname is the configured relay, never a hostname chosen by another player.
-                relay = new InetSocketAddress(uri.getHost(), port);
+                if(!nodeless)relay = new InetSocketAddress(uri.getHost(), port);
                 boolean claimedVerified=j.has("verified") && j.get("verified").getAsBoolean();
                 IdentityPolicy.Decision own=claimedVerified?identityPolicy.check(new IdentityProof.Binding(session,identity.player,
                         identity.name,identity.room,Wire.base64(keys.getPublic().getEncoded())),ownIdentityProof,true).getNow(null):null;
@@ -483,7 +553,8 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 transportExtension=automaticRoutes && j.has("transports") && j.get("transports").getAsInt()==1;
                 presenceExtension=j.has("presence") && j.get("presence").getAsInt()==1;
                 if (candidateExtension && directEnabled && udp != null) prepareDiscovery();
-                resumption = new Resumption(session, identity, udpKey);
+                if(!nodeless)resumption = new Resumption(session, identity, udpKey);
+                startRendezvous(j.has("board") && j.get("board").getAsInt()==1);
                 if(directEnabled && transportExtension)startTransports();
                 ready = true;
                 trace.recordForAttempt(traceAttempt, "CONTROL_CONNECT", "READY", elapsed(connectStarted), null, -1);
@@ -493,7 +564,15 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
             case "peers" -> {
                 if (session == null) throw new IllegalArgumentException("Not ready");
                 JsonArray list = j.getAsJsonArray("peers"); if (list.size() > 24) throw new IllegalArgumentException("Peer limit");
-                latestPeers=list.deepCopy();updatePeers();
+                latestPeers=list.deepCopy();Set<UUID> players=new HashSet<>();
+                for(var item:list)players.add(Wire.id(item.getAsJsonObject(),"player"));
+                nodePlayers=Set.copyOf(players);updatePeers();
+            }
+            case "post" -> {
+                Rendezvous current=rendezvous;if(current==null)return;
+                String topic=Wire.string(j,"topic",32);byte[] data=Wire.unbase64(Wire.string(j,"data",MessageBoard.MAX_POST*2),MessageBoard.MAX_POST);
+                // Not under this lock: introductions call back into it.
+                clock.execute(() -> current.receive(topic,data));
             }
             default -> throw new IllegalArgumentException("Message type");
         }
@@ -527,7 +606,15 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         });
     }
     private void updatePeers() {
-                JsonArray list=latestPeers;
+                JsonArray list=latestPeers;Set<UUID> fromNode=new HashSet<>(),introduced=new HashSet<>();
+                Rendezvous introductions=rendezvous;
+                if(introductions!=null) {
+                    list=latestPeers.deepCopy();for(var item:latestPeers)fromNode.add(Wire.id(item.getAsJsonObject(),"player"));
+                    for(var item:introductions.peers()) {
+                        JsonObject p=item.getAsJsonObject();if(fromNode.contains(Wire.id(p,"player")))continue;
+                        introduced.add(Wire.id(p,"session"));list.add(p);
+                    }
+                }
                 Set<UUID> keep = new HashSet<>();
                 for (JsonElement e : list) {
                     JsonObject p = e.getAsJsonObject(); UUID id = Wire.id(p, "session");
@@ -559,6 +646,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                             for (var item : extra) try { endpoints.add(Endpoints.read(item.getAsJsonObject(), localTest())); }
                             catch (IllegalArgumentException ignored) {}
                         }
+                        peer.directOnly=introduced.contains(id);
                         peer.path.candidates(endpoints, System.nanoTime()); peers.put(id,peer); keep.add(id);
                         peer.transports=transportExtension && p.has("transports") && p.get("transports").getAsInt()==1;
                         if(peer.transports && p.has("tcp")) {
@@ -735,7 +823,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                     } catch(IOException error) { networkFailure(ConnectionTrace.Stage.LAN_DISCOVERY, error); }
                     else lan.update(links);
                 }
-                if(router==null)router=new RouterMapper(udp==null || udp.isClosed()?0:udp.getLocalPort(),tcp==null?0:tcp.port(),relay.getAddress(),trace,traceAttempt);
+                if(router==null)router=new RouterMapper(udp==null || udp.isClosed()?0:udp.getLocalPort(),tcp==null?0:tcp.port(),routeTarget(),trace,traceAttempt);
                 refreshTcpDiscovery();
             }
             advertisedCandidates="";
@@ -762,7 +850,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         if(!transport.sharedPortAvailable()) { tcpSharedPortUnavailable(transport); return; }
         if(System.nanoTime()-lastTcpDiscovery<=TimeUnit.SECONDS.toNanos(30))return;
         lastTcpDiscovery=System.nanoTime();
-        LinkedHashSet<URI> probes=new LinkedHashSet<>(); probes.add(uri);
+        LinkedHashSet<URI> probes=new LinkedHashSet<>(); if(!nodeless)probes.add(uri);
         for(var probe:discovery) { if(probes.size()>=2)break; probes.add(probe.control()); }
         int probeIndex=0;
         for(URI probe:probes) {
@@ -824,6 +912,10 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
             }
             if (udpEnabled && now - lastBind > TimeUnit.SECONDS.toNanos(2)) { lastBind = now; relayUdp(Wire.BIND, new byte[0]); }
             if (now - lastHeartbeat > TimeUnit.SECONDS.toNanos(8)) { lastHeartbeat = now; send(heartbeat(now)); }
+            Rendezvous introductions=rendezvous;
+            if(introductions!=null && now-lastRendezvous>TimeUnit.SECONDS.toNanos(1)) {
+                lastRendezvous=now;introductions.candidates(fullCandidates,fullTcp);introductions.tick(now,nodeless);
+            }
             if (directEnabled) {
                 if (candidateExtension && udp != null && !udp.isClosed()) {
                     if (now - lastStun > TimeUnit.SECONDS.toNanos(10)) {
@@ -892,7 +984,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         for(Peer peer:peers.values()) {
             if(peer.counted)continue;
             if(directReady(peer,now)) { peer.counted=true;directPeers++; }
-            else if(now-peer.created>TimeUnit.SECONDS.toNanos(20)) { peer.counted=true;relayedPeers++; }
+            else if(!peer.directOnly && now-peer.created>TimeUnit.SECONDS.toNanos(20)) { peer.counted=true;relayedPeers++; }
         }
         JsonObject message=Wire.message("heartbeat");
         message.addProperty("directPeers",directPeers);message.addProperty("relayedPeers",relayedPeers);
@@ -900,7 +992,17 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     }
     private boolean localTest() { return uri.getHost().equals("127.0.0.1"); }
     private void prepareDiscovery() {
-        LinkedHashSet<InetSocketAddress> servers = new LinkedHashSet<>(); servers.add(relay);
+        LinkedHashSet<InetSocketAddress> servers = new LinkedHashSet<>(); if(relay!=null)servers.add(relay);
+        if(nodeless && discovery.isEmpty())daemon(() -> {
+            // Names are resolved away from the network clock; a blocked DNS name only removes that one server.
+            LinkedHashSet<InetSocketAddress> resolved=new LinkedHashSet<>();
+            for(InetSocketAddress item:PUBLIC_STUN)try {
+                for(InetAddress address:InetAddress.getAllByName(item.getHostString()))if(address instanceof Inet4Address && Endpoints.isPublic(address)) {
+                    resolved.add(new InetSocketAddress(address,item.getPort()));break;
+                }
+            } catch(UnknownHostException ignored) {}
+            stunServers=List.copyOf(resolved);lastStun=0;
+        },"everywhere-stun").start();
         for (var probe : discovery) {
             if (servers.size() >= 4) break;
             InetSocketAddress address = new InetSocketAddress(probe.control().getHost(), probe.udpPort());
@@ -909,6 +1011,10 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         }
         stunServers = List.copyOf(servers);
         if(!localTest())hostAddresses=HostNetworks.publicAddresses();
+    }
+    /** Only selects the outgoing interface; nothing is sent to this address by the router lookup itself. */
+    private InetAddress routeTarget() throws UnknownHostException {
+        return relay!=null?relay.getAddress():InetAddress.getByAddress(new byte[]{1,1,1,1});
     }
     private void receiveStun(byte[] bytes, InetSocketAddress source) {
         StunCheck check = stunChecks.get(source);
@@ -928,7 +1034,8 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         mappings.values().stream().filter(m -> now - m.at < TimeUnit.SECONDS.toNanos(30))
                 .map(Mapping::endpoint).sorted(Comparator.comparing(InetSocketAddress::toString)).forEach(endpoints::add);
         // The peer already receives this endpoint in ip/port. Keep all four extra slots useful.
-        Mapping primary=mappings.get(relay);
+        if(rendezvous!=null) { JsonArray all=new JsonArray();endpoints.stream().limit(5).forEach(e -> all.add(Endpoints.write(e)));fullCandidates=all; }
+        Mapping primary=relay==null?null:mappings.get(relay);
         if(hasUdp() && primary!=null && now-primary.at<TimeUnit.SECONDS.toNanos(30))endpoints.remove(primary.endpoint);
         JsonArray array = new JsonArray(); endpoints.stream().limit(4).forEach(e -> array.add(Endpoints.write(e)));
         JsonArray tcpArray=new JsonArray();
@@ -939,6 +1046,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
             if(tcp.sharedPortAvailable())tcpMappings.values().stream().filter(m -> now-m.at<TimeUnit.SECONDS.toNanos(60)).map(Mapping::endpoint).forEach(addresses::add);
             addresses.stream().limit(4).forEach(e -> tcpArray.add(Endpoints.write(e)));
         }
+        fullTcp=tcpArray;
         String signature = array.toString()+tcpArray;
         if (signature.equals(advertisedCandidates)) return;
         advertisedCandidates = signature;
@@ -1049,13 +1157,14 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private synchronized void fail(String reason, Throwable cause) {
         if (!ended.compareAndSet(false, true)) return;
         if(ready)try{networkSummary(System.nanoTime(),true);}catch(RuntimeException ignored){}
-        if(!ready && Set.of("Cannot connect to voice service","Voice handshake timed out","Voice connection failed","Voice control send failed").contains(reason))
+        if(!nodeless && !ready && Set.of("Cannot connect to voice service","Voice handshake timed out","Voice connection failed","Voice control send failed").contains(reason))
             NodeSelection.failed(uri);
         trace.recordForAttempt(traceAttempt, "SESSION_CLOSED", reason.equals("Voice session closed") ? "CLOSED"
                 : reason.equals("Voice handshake timed out") ? "TIMEOUT" : "FAILED", elapsed(connectStarted), cause, -1);
         ready = false; connected.completeExceptionally(new IOException(reason, cause));
         clock.shutdownNow(); if(discoveryClock!=null)discoveryClock.shutdownNow();
         if(tcp!=null)tcp.close(); if(lan!=null)lan.close(); if(router!=null)router.close();
+        for(MessageBoard board:boards)board.close();
         if (udp != null) udp.close();
         WebSocket socket = ws;
         boolean leaving=socket!=null && cause==null && Set.of("Voice session closed","Refreshing voice identity","Refreshing long-lived voice session").contains(reason);

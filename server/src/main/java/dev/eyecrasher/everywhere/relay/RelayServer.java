@@ -56,6 +56,8 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
     private final Map<UUID,RateLimit> remotePacketLimits=new HashMap<>();
     private final RateLimit federationPackets=new RateLimit(10000,2000);
     private volatile Federation federation;
+    private volatile PublicBoards boards;
+    private final Map<String,Set<Session>> boardTopics=new HashMap<>();
     private final Map<String,RateLimit> ipLimits = new LinkedHashMap<>();
     private final RateLimit accepts = new RateLimit(10, 20), udpBudget = new RateLimit(5000, 1000);
     private final RateLimit stunBudget = new RateLimit(64, 128);
@@ -87,6 +89,8 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         final byte[] udpKey = Wire.random(32);
         final AtomicLong udpCounter = new AtomicLong();
         final ReplayWindow udpReplay = new ReplayWindow();
+        final RateLimit posts = new RateLimit(5, 32);
+        Set<String> topics = Set.of();
         final RateLimit control = new RateLimit(4, 12), packets = new RateLimit(1500, 200);
         final long created = System.nanoTime();
         Set<UUID> nearby = Set.of();
@@ -160,6 +164,22 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         if(federation!=null)throw new IllegalStateException("Federation already configured");
         federation=new Federation(this,config);
     }
+    synchronized void enableBoards(List<java.net.URI> services) {
+        if(boards!=null)throw new IllegalStateException("Public services already configured");
+        boards=new PublicBoards(services,this::boardPost);
+    }
+    /** Opaque and untrusted: only the players' own clients can open and check it. */
+    private synchronized void boardPost(String topic,byte[] data) {
+        Set<Session> interested=boardTopics.get(topic);if(closed || interested==null)return;
+        JsonObject j=Wire.message("post");j.addProperty("topic",topic);j.addProperty("data",Wire.base64(data));
+        for(Session s:interested)send(s,j);
+    }
+    private void setTopics(Session s,Set<String> next) {
+        for(String topic:s.topics) { Set<Session> old=boardTopics.get(topic);if(old!=null && old.remove(s) && old.isEmpty())boardTopics.remove(topic); }
+        s.topics=next;
+        // A pair of players shares one topic, so a crowd on one topic is not genuine.
+        for(String topic:next) { Set<Session> set=boardTopics.computeIfAbsent(topic,k -> new HashSet<>());if(set.size()<4)set.add(s); }
+    }
     // Server-to-server routing maintenance only; never part of the public health response.
     synchronized Set<String> activeRooms() { return Set.copyOf(rooms.keySet()); }
     public int udpPort() { return udp.getLocalPort(); }
@@ -189,6 +209,7 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         if(federation!=null) {
             JsonObject mesh=federation.health();mesh.addProperty("remoteSessions",remoteSessions.size());j.add("federation",mesh);
         }
+        if(boards!=null)j.addProperty("publicServices",boards.ready());
         if (usage!=null) j.add("usage",usage.snapshot());
         j.addProperty("version", dev.eyecrasher.everywhere.core.BuildVersion.VERSION); j.addProperty("checkedAt", java.time.Instant.now().toString());
         return j;
@@ -237,8 +258,9 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         Session s = sockets.get(ws);
         if (s == null || s.closeRequested) return;
         try {
-            if (!s.control.take()) throw new IllegalArgumentException("Control rate");
             JsonObject j = Wire.parse(text); String type = Wire.string(j, "type", 24);
+            boolean post=s.joined && type.equals("post") && s.posts.take();
+            if (!post && !s.control.take()) throw new IllegalArgumentException("Control rate");
             if (type.equals("join")) { join(s, j); return; }
             if (!s.joined) throw new IllegalArgumentException("Not joined");
             if (type.equals("nearby")) {
@@ -276,6 +298,14 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
                 if (!next.equals(s.candidates) || !tcp.equals(s.tcpCandidates)) {
                     s.candidates=Set.copyOf(next); s.tcpCandidates=Set.copyOf(tcp); refreshPeerData(s);
                 }
+            } else if (type.equals("topics")) {
+                JsonArray list=j.getAsJsonArray("topics");if(list.size()>MAX_NEARBY)throw new IllegalArgumentException("Topic limit");
+                Set<String> next=new HashSet<>();
+                for(JsonElement item:list) { String topic=item.getAsString();if(!topic.matches("[a-f0-9]{32}"))throw new IllegalArgumentException("Topic");next.add(topic); }
+                if(boards!=null)setTopics(s,Set.copyOf(next));
+            } else if (type.equals("post")) {
+                String topic=Wire.string(j,"topic",32);byte[] data=Wire.unbase64(Wire.string(j,"data",MessageBoard.MAX_POST*2),MessageBoard.MAX_POST);
+                if(post && boards!=null && s.topics.contains(topic))boards.publish(topic,data);
             } else if (type.equals("heartbeat")) {
                 if(usage!=null && j.has("directPeers"))countPaths(s,j.get("directPeers").getAsInt(),j.get("relayedPeers").getAsInt());
             } else throw new IllegalArgumentException("Message type");
@@ -386,7 +416,7 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         JsonObject j = Wire.message("welcome"); j.addProperty("session", s.id.toString());
         j.addProperty("udpKey", Wire.base64(s.udpKey)); j.addProperty("udpPort", udpPort());
         j.addProperty("verified", verified); j.addProperty("candidates", true); j.addProperty("transports",1);j.addProperty("presence",1);
-        j.addProperty("identity",1);send(s, j); refresh(s);publish(s);
+        j.addProperty("identity",1);if(boards!=null)j.addProperty("board",1);send(s, j); refresh(s);publish(s);
     }
     private boolean allowed(Session a, Session b) {
         return a != b && a.joined && b.joined && !a.closeRequested && !b.closeRequested && related(a.id,a.room,b.id,b.player,b.room) && a.dimension.equals(b.dimension)
@@ -497,7 +527,9 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         if (frame.kind() != Wire.END && target.udpPreferred && target.endpoint != null && System.nanoTime() - target.lastUdp < TimeUnit.SECONDS.toNanos(8)) {
             if(sendUdp(target, Wire.ROUTE, bytes, target.endpoint) && frame.kind()==Wire.VOICE)relayedUdpVoice++;
         } else if (queued(target.ws) < MAX_QUEUE) {
-            target.ws.send(bytes); if(frame.kind()==Wire.VOICE)relayedWssVoice++;
+            try { target.ws.send(bytes); }
+            catch(org.java_websocket.exceptions.WebsocketNotConnectedException closing) { return; }
+            if(frame.kind()==Wire.VOICE)relayedWssVoice++;
         } else relayQueueDrops++;
     }
     private void receiveUdp() {
@@ -719,7 +751,11 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         if(s.closeRequested)return;
         // Already closing: onClose, or the next expiry pass, removes it with its real reason.
         if(!s.ws.isOpen())return;
-        if (queued(s.ws) < MAX_CONTROL_QUEUE) s.ws.send(Wire.GSON.toJson(message));
+        if (queued(s.ws) < MAX_CONTROL_QUEUE) {
+            // The socket can close after the check above; that must not interrupt updates for the other players.
+            try { s.ws.send(Wire.GSON.toJson(message)); }
+            catch(org.java_websocket.exceptions.WebsocketNotConnectedException closing) {}
+        }
         else { controlQueueDrops++; requestClose(s.ws,1008,"Slow connection"); }
     }
     private void describeIdentity(Session recipient,UUID session,UUID player,String name,String room,String key,boolean verified,JsonObject proof) {
@@ -792,7 +828,7 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         }
     }
     private void detach(Session s) {
-        sockets.remove(s.ws,s); s.joined=false; s.links=Set.of();
+        setTopics(s,Set.of());sockets.remove(s.ws,s); s.joined=false; s.links=Set.of();
         if (sessions.remove(s.id,s)) {
             Set<Session> presenceAffected=new LinkedHashSet<>();presenceObservers(s.presence,presenceAffected);presenceIndex.remove(s.id);
             if(federation!=null) { JsonObject leave=Wire.message("leave");leave.addProperty("session",s.id.toString());federation.broadcast(leave); }

@@ -64,6 +64,7 @@ public final class EverywhereMod {
     private volatile long generation, audioEpoch;
     private State state = State.WAITING;
     private String retryCause = "connection";
+    private final NodeFallback nodeFallback=new NodeFallback();
     private String availableUpdate;
     private KeyMapping settingsKey;
     private volatile Map<UUID,Double> distances = Map.of();
@@ -176,6 +177,9 @@ public final class EverywhereMod {
         }
         if (waitTicks > 0) { waitTicks--; return; }
         if (transport == null) { if(!resolving)connect(mc,current); return; }
+        if (transport.nodeless() && ticks % 20 == 0) nodeFallback.probe(config.directoryUris(),current.room(),() -> mc.execute(() -> {
+            if(transport!=null && transport.nodeless()) { LOG.info("A voice node answers again; leaving direct-only mode"); reconnect(); }
+        }));
         if (ticks < resumeWorldTick || bridge == null || !transport.isReady()) return;
         List<net.minecraft.world.entity.player.Player> local = new ArrayList<>(mc.level.players());
         local.removeIf(p -> p == mc.player || p.isSpectator() || p.distanceToSqr(mc.player) > 48*48);
@@ -264,7 +268,8 @@ public final class EverywhereMod {
                 // HttpClient/JCA initialization, directory access and key generation must never
                 // hold up the render thread, including the first ever connection in this JVM.
                 NetworkDirectory.Route route;
-                if(directories.isEmpty()) route=new NetworkDirectory.Route(fallback,List.of());
+                if(nodeFallback.active()) route=new NetworkDirectory.Route(VoiceClient.NODELESS,List.of());
+                else if(directories.isEmpty()) route=new NetworkDirectory.Route(fallback,List.of());
                 else {
                     try {
                         CompletableFuture<NetworkDirectory.Route> lookup=NetworkDirectory.lookup(directories,current.room(),trace);
@@ -334,7 +339,8 @@ public final class EverywhereMod {
                     if (scope==null || !scope.retains(captureScope(mc))) { shutdown(false); waitTicks=20; state=State.MOVING; return; }
                     bridge=new PlasmoBridge(EverywhereMod.this,serverId,preparedBridge); bridge.initialize();
                     List<URI> directories=config.directoryUris();
-                    if (directoryWarmup==null && !directories.isEmpty()) directoryWarmup=NetworkDirectory.keepWarm(directories,id.room());
+                    if (directoryWarmup==null && !directories.isEmpty() && !transport.nodeless()) directoryWarmup=NetworkDirectory.keepWarm(directories,id.room());
+                    nodeFallback.connected(transport.nodeless());
                     attempt=0; nextDiagnosticsTick=ticks+200; state=State.CONNECTED;
                     trace.recordForAttempt(traceAttempt,"AUDIO","READY",elapsed(audioStarted),null,0);
                     LOG.info("External Plasmo Voice session initialized");
@@ -387,6 +393,8 @@ public final class EverywhereMod {
     }
     private void retry(long epoch,String reason) {
         if(epoch!=generation)return;
+        boolean before=nodeFallback.active(); nodeFallback.failed(reason,config.direct);
+        if(!before && nodeFallback.active())attempt=0; // Every node was tried: do not make the player wait again.
         shutdown(true); attempt=Math.min(attempt+1,6); waitTicks=RetryDelay.ticks(attempt);
         retryCause=reason; state=State.RETRYING; trace.record("RETRY","START",waitTicks*50L,null,attempt);
         LOG.info("Voice reconnect scheduled: cause={}, attempt={}, delayTicks={}",retryCause,attempt,waitTicks);
@@ -426,11 +434,13 @@ public final class EverywhereMod {
         else { attempt=0; waitTicks=0; state=nativeVoice?State.NATIVE:State.WAITING; }
     }
     void reconnect() {
+        nodeFallback.reset();
         shutdown(true); attempt=0; waitTicks=0;
         state=!config.enabled?State.DISABLED:nativeVoice?State.NATIVE:State.CONNECTING;
     }
     Component statusComponent() {
         if (!config.enabled) return tr("status.disabled");
+        if (state==State.CONNECTED && transport!=null && transport.nodeless()) return tr(transport.publicServiceReady()?"status.nodeless":"status.isolated");
         if (state==State.RETRYING) return tr("status.retrying",tr("error."+retryCause),Math.max(1,(waitTicks+19)/20));
         return tr("status."+state.name().toLowerCase(Locale.ROOT));
     }
@@ -438,6 +448,9 @@ public final class EverywhereMod {
         VoiceClient client=transport;
         if (client==null || !client.isReady())return tr("paths.none");
         var stats=client.networkStats();
+        var paths=client.paths();
+        long waiting=paths.stream().filter(path -> path.route().equals("none")).count(), relayed=paths.stream().filter(path -> path.route().startsWith("VPS")).count();
+        if(waiting>0 || client.nodeless())return tr("paths.mixed",stats.udpDirect()+stats.tcpDirect(),relayed,waiting);
         return tr("paths.count",stats.udpDirect()+stats.tcpDirect(),Math.max(0,client.peers().size()-stats.udpDirect()-stats.tcpDirect()));
     }
     Component accountComponent() {
@@ -465,7 +478,7 @@ public final class EverywhereMod {
         diagnosticLine("Voice packets: directUDP="+packets.directUdpVoicePackets()+", directTCP="+packets.directTcpVoicePackets()
                 +", VPS="+packets.relayedVoicePackets(),show);
         int n=0;
-        for(var peer:client.peerDiagnostics())if(show || peer.route().startsWith("VPS")) {
+        for(var peer:client.peerDiagnostics())if(show || peer.route().startsWith("VPS") || peer.route().equals("none")) {
             diagnosticLine("Path "+(++n)+": "+peer.route()+", UDP candidates="+peer.candidates()+", confirmed="+peer.confirmed()
                     +", checks="+peer.checks()+", replies="+peer.replies()+", expired="+peer.expiredChecks()
                     +", RTT="+(peer.udpRttMillis()<0?"n/a":peer.udpRttMillis()+"ms")
@@ -518,7 +531,7 @@ public final class EverywhereMod {
             if(lines.size()>=limit-1 && paths.size()-n>1) { lines.add(tr("path.more",paths.size()-n)); break; }
             var path=paths.get(n);
             if(path.reason().isEmpty())lines.add(tr("path.direct",path.name(),tr("path."+path.route().toLowerCase(Locale.ROOT)),Math.max(0,path.rttMillis())));
-            else lines.add(tr("path.relay",path.name(),tr("path.reason."+path.reason())));
+            else lines.add(tr(path.route().equals("none")?"path.none":"path.relay",path.name(),tr("path.reason."+path.reason())));
         }
         return lines;
     }

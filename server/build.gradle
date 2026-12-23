@@ -105,6 +105,18 @@ tasks.register('verifyTlsFallback', JavaExec) {
     mainClass = 'dev.eyecrasher.everywhere.core.TlsFallbackTest'
 }
 check.dependsOn verifyTlsFallback
+tasks.register('verifyPublicFallback', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.eyecrasher.everywhere.core.PublicFallbackTest'
+}
+check.dependsOn verifyPublicFallback
+tasks.register('verifyLiveServices', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.eyecrasher.everywhere.core.PublicFallbackTest'
+    args 'live'
+}
 tasks.register('verifyReleaseLoad', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
@@ -133,7 +145,7 @@ tasks.register('verifyPublicTlsFallback', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'dev.eyecrasher.everywhere.core.TlsFallbackTest'
-    providers.gradleProperty('discoveryNodes').getOrElse('wss://79.76.120.82/voice,wss://158.179.207.22/voice').split(',').each { args it }
+    providers.gradleProperty('discoveryNodes').getOrElse('wss://158.178.153.219/voice,wss://158.179.207.22/voice').split(',').each { args it }
 }
 tasks.register('verifyAutomaticRoutes', JavaExec) {
     dependsOn testClasses
@@ -150,13 +162,13 @@ tasks.register('verifyPublicSessions', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'dev.eyecrasher.everywhere.relay.SessionTest'
-    args providers.gradleProperty('relayUrl').getOrElse('wss://79.76.120.82/voice')
+    args providers.gradleProperty('relayUrl').getOrElse('wss://158.178.153.219/voice')
 }
 tasks.register('verifyPublicDiscovery', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'dev.eyecrasher.everywhere.core.TcpDiscoveryTest'
-    providers.gradleProperty('discoveryNodes').getOrElse('wss://79.76.120.82/voice,wss://158.179.207.22/voice').split(',').each { args it }
+    providers.gradleProperty('discoveryNodes').getOrElse('wss://158.178.153.219/voice,wss://158.179.207.22/voice').split(',').each { args it }
 }
 tasks.register('verifyDirectory', JavaExec) {
     dependsOn testClasses
@@ -167,7 +179,7 @@ tasks.register('verifyPublicRelay', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'dev.eyecrasher.everywhere.relay.RelayTest'
-    args providers.gradleProperty('relayUrl').getOrElse('wss://79.76.120.82/voice')
-    args providers.gradleProperty('directoryUrl').getOrElse('https://79.76.120.82/route')
+    args providers.gradleProperty('relayUrl').getOrElse('wss://158.178.153.219/voice')
+    args providers.gradleProperty('directoryUrl').getOrElse('https://158.178.153.219/route')
     args providers.gradleProperty('testRoom').getOrElse('a'.repeat(64))
 }
