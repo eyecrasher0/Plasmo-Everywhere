@@ -1097,7 +1097,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
             var tcpStats=tcp==null?null:tcp.diagnostics(peer.session);
             boolean tcpReady=tcpStats!=null && tcpStats.ready();
             Tag route=selected!=null && udp!=null && !udp.isClosed()?(HostNetworks.privateAddress(selected.getAddress())?Tag.LAN_UDP:Tag.DIRECT_UDP)
-                    :tcpReady?Tag.DIRECT_TCP:hasUdp()?Tag.VPS_UDP:Tag.VPS_WSS;
+                    :tcpReady?Tag.DIRECT_TCP:peer.directOnly?Tag.NO_PATH:hasUdp()?Tag.VPS_UDP:Tag.VPS_WSS;
             boolean changed=route!=peer.loggedRoute;
             if(!due && !changed)continue;
             var crypto=peer.crypto.openDiagnostics();
