@@ -20,7 +20,11 @@ The number of players on the Minecraft server does not matter. Each player can t
 
 The addon automatically selects a low-latency relay. Players connected through different project relays can still talk together. It tries to connect players directly and uses a relay when a direct connection is unavailable. Servers with their own Plasmo Voice setup take priority automatically.
 
+If no project relay can be reached, players find each other through public message services (EMQX, HiveMQ and two Nostr relays) and public STUN servers. In this mode voice works only between players who can connect directly; the menu shows it. The mod keeps looking for a relay and returns to it automatically.
+
 Direct connections reveal your IP to peers. Relays process temporary player and world data for discovery. Licensed voice keys are independently verified. If Mojang’s player certificates are unavailable, the relay checks the account login instead, and the menu says so. Offline-mode accounts work too, but cannot be fully authenticated on first contact.
+
+Introductions sent through public services are encrypted and can be opened only by someone who sees both players on the same Minecraft server. Voice and your network address are never sent there in readable form. As with any website, the service operator sees the IP address that connects to it. Public services are contacted only when the relays are unreachable.
 
 Relay statistics are anonymous totals: the number of sessions, their length and how they ended, and how many player connections were direct or relayed. They contain no names, addresses or server details.
 
