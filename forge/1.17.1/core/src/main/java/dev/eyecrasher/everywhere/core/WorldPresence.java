@@ -15,6 +15,8 @@ public final class WorldPresence {
     public record Point(int entity,double x,double y,double z) {
         public Point {
             if(!coordinate(x) || !coordinate(y) || !coordinate(z))throw new IllegalArgumentException("Presence position");
+            // Discovery needs a shared block position, not sub-block movement.
+            x=Math.floor(x);y=Math.floor(y);z=Math.floor(z);
         }
         private static boolean coordinate(double value) { return Double.isFinite(value) && Math.abs(value)<=64_000_000; }
         private boolean agrees(Point other) {

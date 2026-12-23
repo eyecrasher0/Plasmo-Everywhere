@@ -24,7 +24,7 @@ final class TcpDiscovery {
                     ssl.startHandshake(); socket=ssl;
                 }
                 String host=relay.getHost().contains(":")?"["+relay.getHost()+"]":relay.getHost();
-                String request="GET /tcp-discovery HTTP/1.1\r\nHost: "+host+":"+port+"\r\nConnection: close\r\n\r\n";
+                String request="GET /tcp-discovery HTTP/1.1\r\nHost: "+host+":"+port+"\r\n"+AuthenticationContext.HEADER+": "+AuthenticationContext.HEADER_VALUE+"\r\nConnection: close\r\n\r\n";
                 socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII)); socket.getOutputStream().flush();
                 return response(socket.getInputStream(),!secure);
             } finally { deadline.cancel(false); }

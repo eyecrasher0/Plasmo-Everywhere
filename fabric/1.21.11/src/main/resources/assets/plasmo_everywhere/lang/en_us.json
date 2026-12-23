@@ -1,4 +1,5 @@
 {
+  "plasmo_everywhere.activation.proximity": "Proximity",
   "key.plasmo_everywhere.settings": "Plasmo Everywhere settings",
   "plasmo_everywhere.screen.open": "Voice connection status and Everywhere settings",
   "plasmo_everywhere.status.waiting": "Waiting for a multiplayer server",

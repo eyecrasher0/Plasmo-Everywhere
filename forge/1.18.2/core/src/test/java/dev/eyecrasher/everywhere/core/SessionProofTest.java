@@ -32,6 +32,7 @@ final class SessionProofTest {
             client.close();
             Socket socket=new Socket(); client.onOpen(socket);
             var message=Wire.message("challenge"); message.addProperty("protocol",1); message.addProperty("challenge",challenge);
+            message.addProperty("authentication",AuthenticationContext.VERSION);message.addProperty("session",UUID.randomUUID().toString());
             client.onText(socket,message.toString(),true); client.onPing(socket,ByteBuffer.allocate(0));
             check(socket.aborted && socket.pongs==0 && authenticated.get()==0,"Late WebSocket callbacks cannot revive a closed session");
             check(closed.get()==1,"Close callback occurs once");

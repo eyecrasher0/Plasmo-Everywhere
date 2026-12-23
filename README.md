@@ -18,6 +18,8 @@ Join the same Minecraft server. Voice connects automatically, including nearby p
 
 The addon automatically selects a low-latency relay. Players connected through different project relays can still talk together. It tries to connect players directly and uses a relay when a direct connection is unavailable. Servers with their own Plasmo Voice setup take priority automatically.
 
+Direct connections reveal your IP to peers. Relays process temporary player and world data for discovery. Licensed voice keys are independently verified; offline-mode identities cannot be fully authenticated on first contact.
+
 ## Build
 
 Each `<loader>/<minecraft-version>/` folder is a standalone Gradle project. Use its Gradle wrapper and a compatible JDK. For example, with Java 25:
@@ -28,6 +30,9 @@ cd fabric/26.3
 ```
 
 The client JAR is written to that folder’s `build/libs/`. Choose the JAR without `sources`, `thin` or `dev` in its name.
+
+The backend is built separately in `server/` with Java 21 and `./gradlew build`.
+Run `python3 tools/verify_shared_core.py` to check that all projects use the same protocol sources.
 
 ## License
 

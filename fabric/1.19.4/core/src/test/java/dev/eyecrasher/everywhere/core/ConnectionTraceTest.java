@@ -43,12 +43,12 @@ final class ConnectionTraceTest {
                 "Malformed exceptions do not break recording");
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             List<Future<?>> pending = new ArrayList<>();
-            for (int n = 0; n < 1000; n++) pending.add(workers.submit(() -> trace.record("SESSION", "START", 0, null, 0)));
+            for (int n = 0; n < 2000; n++) pending.add(workers.submit(() -> trace.record("SESSION", "START", 0, null, 0)));
             for (Future<?> request : pending) request.get(5, TimeUnit.SECONDS);
         }
-        require(trace.snapshot().size() == ConnectionTrace.CAPACITY && trace.dropped() == 1003 - ConnectionTrace.CAPACITY,
+        require(trace.snapshot().size() == ConnectionTrace.CAPACITY && trace.dropped() == 2003 - ConnectionTrace.CAPACITY,
                 "Concurrent event history is bounded and counts dropped records");
-        require(delivered.size() == 1003 && outsideLock.get(), "Already sanitized sink events run outside trace lock");
+        require(delivered.size() == 2003 && outsideLock.get(), "Already sanitized sink events run outside trace lock");
         try { trace.snapshot().clear(); throw new AssertionError("Mutable snapshot"); }
         catch (UnsupportedOperationException expected) {}
         new ConnectionTrace(event -> { throw new AssertionError("Broken logger"); }).record("SESSION", "START", 0, null, 0);

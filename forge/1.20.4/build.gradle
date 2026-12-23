@@ -9,7 +9,7 @@ plugins {
 }
 allprojects {
     group = 'dev.eyecrasher.everywhere'
-    version = '1.0.0-beta.3'
+    version = '1.0.0-beta.4'
     repositories { mavenCentral() }
 }
 // Public, deterministic build inputs only. No paths, timestamps or environment
@@ -17,10 +17,10 @@ allprojects {
 def releaseInputs = files(
         'build.gradle', 'settings.gradle', 'gradle.properties', 'gradlew', 'gradlew.bat',
         'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties',
-        'core/build.gradle', 'relay/build.gradle',
+        'core/build.gradle',
         'LICENSE', 'licenses/NOTICE.md', 'artwork/icon.png',
         fileTree('licenses') { include '*.txt' },
-        fileTree('core/src/main'), fileTree('src/main'), fileTree('relay/src/main'))
+        fileTree('core/src/main'), fileTree('src/main'))
 def buildInfo = layout.buildDirectory.file('generated/release/build.json')
 tasks.register('writeBuildInfo') {
     inputs.files(releaseInputs).withPropertyName('releaseInputs').withPathSensitivity(PathSensitivity.RELATIVE)
@@ -115,7 +115,7 @@ tasks.register('verifyClientState', JavaExec) {
 }
 tasks.named('test') { enabled = false }
 check.dependsOn verifyClientState
-tasks.named('build') { dependsOn ':core:build', ':relay:build', 'reobfShadowJar' }
+tasks.named('build') { dependsOn ':core:build', 'reobfShadowJar' }
 
 // Development-only validation mod: never packaged in the release archive.
 if (project.hasProperty('smokeTest')) {

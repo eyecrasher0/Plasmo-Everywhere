@@ -5,6 +5,7 @@ import java.util.*;
 
 public final class ProtocolTest {
     public static void main(String[] args) throws Exception {
+        IdentityProofTest.verify();
         WorldPresenceTest.run();
         UUID a = UUID.randomUUID(), b = UUID.randomUUID(), outsider = UUID.randomUUID();
         KeyPair ka = PeerCrypto.keyPair(), kb = PeerCrypto.keyPair();
@@ -45,6 +46,7 @@ public final class ProtocolTest {
         TcpCapabilityTest.verify();
         DirectoryFallbackTest.verify();
         ConnectionTraceTest.verify();
+        NetworkDetailTest.verify();
         RuntimeCompatTest.verify();
         TlsProxyCloseTest.verify();
         NodeSelectionTest.verify();

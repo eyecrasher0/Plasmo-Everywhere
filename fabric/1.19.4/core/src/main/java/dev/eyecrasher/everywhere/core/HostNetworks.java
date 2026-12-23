@@ -6,9 +6,51 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import dev.eyecrasher.everywhere.core.NetworkDetail.Field;
 
 /** Reads interfaces and the existing default gateway; never changes host routing. */
 final class HostNetworks {
+    static String traceInterfaces(ConnectionTrace trace,int attempt,String previous) {
+        List<NetworkDetail> observations=new ArrayList<>();
+        try {
+            var interfaces=NetworkInterface.getNetworkInterfaces();
+            if(interfaces!=null)for(var network:Collections.list(interfaces)) {
+                if(observations.size()>=32)break;
+                var addresses=network.getInterfaceAddresses();
+                long v4=addresses.stream().filter(a -> a.getAddress() instanceof Inet4Address).count();
+                long v6=addresses.stream().filter(a -> a.getAddress() instanceof Inet6Address).count();
+                var detail=trace.detail().number(Field.INTERFACE,network.getIndex()).flag(Field.UP,network.isUp())
+                        .tag(Field.INTERFACE_KIND,interfaceKind(network))
+                        .flag(Field.LOOPBACK,network.isLoopback()).flag(Field.VIRTUAL,network.isVirtual())
+                        .flag(Field.POINT_TO_POINT,network.isPointToPoint()).flag(Field.MULTICAST,network.supportsMulticast())
+                        .number(Field.MTU,network.getMTU()).number(Field.IPV4,v4).number(Field.IPV6,v6);
+                observations.add(detail);
+                for(var address:addresses.stream().limit(4).toList()) {
+                    if(observations.size()>=32)break;
+                    observations.add(trace.detail().number(Field.INTERFACE,network.getIndex())
+                            .endpoint(Field.LOCAL,new InetSocketAddress(address.getAddress(),0)).number(Field.PREFIX,address.getNetworkPrefixLength()));
+                }
+            }
+            String signature=observations.stream().map(o -> o.snapshot().toString()).collect(java.util.stream.Collectors.joining("|"));
+            if(!signature.equals(previous))for(NetworkDetail detail:observations)
+                trace.network(attempt,ConnectionTrace.Stage.NETWORK_INTERFACE,ConnectionTrace.Result.READY,0,null,detail);
+            return signature;
+        }catch(SocketException error) {
+            trace.network(attempt,ConnectionTrace.Stage.NETWORK_INTERFACE,ConnectionTrace.Result.FAILED,-1,error,trace.detail());return previous;
+        }
+    }
+    private static NetworkDetail.Tag interfaceKind(NetworkInterface network) throws SocketException {
+        if(network.isLoopback())return NetworkDetail.Tag.LOOPBACK;
+        // Classify locally; custom interface names and descriptions never enter a log.
+        String text=(network.getName()+" "+network.getDisplayName()).toLowerCase(Locale.ROOT);
+        if(text.contains("docker") || text.contains("veth") || text.contains("virbr"))return NetworkDetail.Tag.CONTAINER;
+        if(text.contains("wireguard") || text.contains("radmin") || text.contains("hamachi") || text.contains("tailscale")
+                || text.contains("zerotier") || text.contains("vpn") || text.contains("tun") || text.contains("tap")
+                || text.startsWith("wg"))return NetworkDetail.Tag.VPN;
+        if(text.contains("wifi") || text.contains("wi-fi") || text.contains("wlan") || text.contains("802.11"))return NetworkDetail.Tag.WIFI;
+        if(text.contains("ethernet") || text.startsWith("eth") || text.startsWith("enp"))return NetworkDetail.Tag.ETHERNET;
+        return NetworkDetail.Tag.OTHER;
+    }
     record Link(NetworkInterface network, Inet4Address address, short prefix) {
         boolean contains(InetAddress other) { return subnet(address, other, prefix); }
     }

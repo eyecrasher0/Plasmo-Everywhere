@@ -11,6 +11,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import javax.net.ssl.SSLContext;
+import dev.eyecrasher.everywhere.core.NetworkDetail.Field;
+import dev.eyecrasher.everywhere.core.NetworkDetail.Tag;
 
 /** Minecraft-independent client, also exercised by the relay integration tests. */
 public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
@@ -36,7 +38,13 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         }
         private boolean matches(Identity identity) { return player.equals(identity.player) && room.equals(identity.room); }
     }
-    @FunctionalInterface public interface Authenticator { CompletableFuture<Boolean> authenticate(String challenge); }
+    @FunctionalInterface public interface Authenticator {
+        CompletableFuture<Boolean> authenticate(String challenge);
+        default CompletableFuture<JsonObject> proof(IdentityProof.Binding binding,String serverId) {
+            return CompletableFuture.completedFuture(null);
+        }
+        default boolean requiresProof(){return false;}
+    }
     public interface Listener {
         default void ready() {}
         default void peers(Collection<PeerInfo> peers) {}
@@ -50,6 +58,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private final SSLContext tls;
     private final Listener listener;
     private final Authenticator authenticator;
+    private final IdentityPolicy identityPolicy;
     private final Resumption previous;
     private final KeyPair keys = PeerCrypto.keyPair();
     private final HttpClient http;
@@ -59,9 +68,24 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private final ScheduledExecutorService clock = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "everywhere-network"));
     private final ConcurrentMap<UUID,Peer> peers = new ConcurrentHashMap<>();
     private final ConcurrentMap<ConnectionTrace.Stage,Long> lastTraceFailure = new ConcurrentHashMap<>();
+    private record IoFailure(ConnectionTrace.Stage stage,InetSocketAddress endpoint) {}
+    private final Map<IoFailure,Long> lastIoFailure=new LinkedHashMap<>();
+    private final LongAdder udpSent=new LongAdder(),udpReceived=new LongAdder(),udpSendFailures=new LongAdder(),
+            unknownPeer=new LongAdder(),unexpectedSource=new LongAdder(),authRejected=new LongAdder(),
+            rateRejected=new LongAdder(),malformed=new LongAdder(),stunSent=new LongAdder(),stunReceived=new LongAdder();
+    private final LongAdder audioReceived=new LongAdder(),audioBytes=new LongAdder(),audioEnds=new LongAdder(),invalidAudio=new LongAdder();
+    private long lastNetworkSummary;
+    private volatile String interfaceSignature="";
+    private final NetworkReachability reachability=new NetworkReachability();
     // Preserve counters/replay windows if the same session leaves and re-enters proximity.
     // Recreating its crypto would reuse AES-GCM nonces under the same session keys.
     private final Map<UUID,Peer> knownPeers = new HashMap<>();
+    private record PeerIdentity(IdentityProof.Binding binding,JsonObject proof,
+                                CompletableFuture<IdentityPolicy.Decision> decision) {}
+    private final Map<UUID,PeerIdentity> peerIdentities=new HashMap<>();
+    private JsonArray latestPeers=new JsonArray();
+    private volatile long ownIdentityExpires=Long.MAX_VALUE;
+    private JsonObject ownIdentityProof;
     private final DatagramSocket udp;
     private final List<NetworkDirectory.Probe> discovery;
     private final RateLimit probeBudget = new RateLimit(64, 64);
@@ -80,7 +104,8 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private volatile boolean presenceExtension;
     private WorldPresence.Snapshot presence,lastPublishedPresence;
     private long lastPresencePublished;
-    private long lastLan,lastTcpDiscovery;
+    private long lastLan;
+    private volatile long lastTcpDiscovery;
     private boolean reportedSharedPortUnavailable;
     private final AtomicLong directUdpVoice=new AtomicLong(),directTcpVoice=new AtomicLong(),relayedVoice=new AtomicLong();
     private volatile String advertisedCandidates = "";
@@ -97,6 +122,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private ByteArrayOutputStream binary = new ByteArrayOutputStream();
     private volatile WebSocket ws;
     private volatile UUID session;
+    private UUID announcedSession;
     private volatile byte[] udpKey;
     private volatile InetSocketAddress relay;
     private volatile Set<UUID> nearby = Set.of();
@@ -113,6 +139,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         final UUID session, player;
         final String name, publicKey;
         final boolean verified;
+        final long identityExpires;
         final PeerCrypto crypto;
         final RateLimit receive = new RateLimit(65, 100);
         final RateLimit control = new RateLimit(20, 32);
@@ -124,9 +151,12 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         final ArrayDeque<PendingAudio> pending=new ArrayDeque<>();
         boolean warmed;
         long lastBeacon;
-        Peer(JsonObject j, KeyPair keys, UUID self) {
+        long lastCheckLog,lastReplyLog;
+        Tag loggedRoute;
+        String loggedCandidates="";
+        Peer(JsonObject j, KeyPair keys, UUID self,boolean independentlyVerified,long identityExpires) {
             session = Wire.id(j, "session"); player = Wire.id(j, "player"); name = Wire.string(j, "name", 16);
-            publicKey = Wire.string(j, "key", 128); verified = j.get("verified").getAsBoolean();
+            publicKey = Wire.string(j, "key", 128); verified = independentlyVerified;this.identityExpires=identityExpires;
             crypto = new PeerCrypto(keys, self, session, Wire.unbase64(publicKey, 64));
         }
         PeerInfo info(boolean tcp) { return new PeerInfo(session, player, name, verified, tcp || path.selected(System.nanoTime()) != null); }
@@ -162,9 +192,16 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private VoiceClient(URI uri, SSLContext tls, Identity identity, boolean directEnabled, boolean udpEnabled,
                 Authenticator authenticator, Listener listener, List<NetworkDirectory.Probe> discovery, DatagramSocket socket, Resumption previous,boolean automaticRoutes,
                 ConnectionTrace trace) throws Exception {
+        this(uri,tls,identity,directEnabled,udpEnabled,authenticator,listener,discovery,socket,previous,automaticRoutes,trace,IdentityPolicy.official());
+    }
+    // Test fixtures may supply a synthetic issuer/policy; no wire, config or JVM flag enables this.
+    VoiceClient(URI uri, SSLContext tls, Identity identity, boolean directEnabled, boolean udpEnabled,
+                Authenticator authenticator, Listener listener, List<NetworkDirectory.Probe> discovery, DatagramSocket socket, Resumption previous,boolean automaticRoutes,
+                ConnectionTrace trace,IdentityPolicy identityPolicy) throws Exception {
         if (!uri.getScheme().equals("wss") && !(uri.getScheme().equals("ws") && uri.getHost().equals("127.0.0.1")))
             throw new IllegalArgumentException("TLS is required outside loopback");
         this.uri = uri; this.identity = identity; this.listener = listener; this.authenticator = authenticator;
+        this.identityPolicy=Objects.requireNonNull(identityPolicy);
         this.trace = Objects.requireNonNull(trace); this.traceAttempt = trace.attempts();
         this.previous = previous != null && previous.matches(identity) ? previous : null;
         this.directEnabled = directEnabled; this.udpEnabled = udpEnabled;
@@ -181,6 +218,18 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     public CompletableFuture<Void> connect() {
         if (ended.get() || !started.compareAndSet(false, true)) return connected;
         connectStarted = System.nanoTime();
+        String os=System.getProperty("os.name","").toLowerCase(Locale.ROOT);
+        trace.network(traceAttempt,ConnectionTrace.Stage.NETWORK_RUNTIME,ConnectionTrace.Result.START,0,null,trace.detail()
+                .number(Field.JAVA,Runtime.version().feature()).tag(Field.PLATFORM,os.contains("win")?Tag.WINDOWS:os.contains("linux")?Tag.LINUX:os.contains("mac")?Tag.MACOS:Tag.OTHER)
+                .flag(Field.PREFER_IPV4,Boolean.getBoolean("java.net.preferIPv4Stack"))
+                .flag(Field.PREFER_IPV6,Boolean.getBoolean("java.net.preferIPv6Addresses"))
+                .flag(Field.IPV6_SYSTEM,"system".equalsIgnoreCase(System.getProperty("java.net.preferIPv6Addresses","")))
+                .flag(Field.SYSTEM_PROXY,Boolean.getBoolean("java.net.useSystemProxies"))
+                .flag(Field.SOCKS_PROXY,!System.getProperty("socksProxyHost","").isBlank())
+                .flag(Field.HTTP_PROXY,!System.getProperty("http.proxyHost","").isBlank())
+                .flag(Field.HTTPS_PROXY,!System.getProperty("https.proxyHost","").isBlank())
+                .flag(Field.DIRECT_ENABLED,directEnabled).flag(Field.UDP_ENABLED,udpEnabled)
+                .endpoint(Field.LOCAL,udp==null?null:(InetSocketAddress)udp.getLocalSocketAddress()));
         trace.recordForAttempt(traceAttempt, "CONTROL_CONNECT", "START", -1, null, -1);
         tlsFallback.connect(uri, this)
                 .whenComplete((socket, error) -> {
@@ -324,7 +373,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         } catch (Exception e) { fail("Invalid voice service message", e); }
         socket.request(1); return null;
     }
-    private void control(JsonObject j) throws Exception {
+    private synchronized void control(JsonObject j) throws Exception {
         String type = Wire.string(j, "type", 24);
         switch (type) {
             case "challenge" -> {
@@ -332,12 +381,19 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 joined = true;
                 String challenge = Wire.string(j, "challenge", 40);
                 if (!challenge.matches("[a-f0-9]{40}")) throw new IllegalArgumentException("Challenge");
+                if (!j.has("authentication") || j.get("authentication").getAsInt()!=AuthenticationContext.VERSION)
+                    throw new IllegalArgumentException("Voice service authentication update required");
+                announcedSession=Wire.id(j,"session");
+                byte[] clientNonce=Wire.random(32);
+                String publicKey=Wire.base64(keys.getPublic().getEncoded());
+                String serverId=AuthenticationContext.serverId(challenge,clientNonce,announcedSession,
+                        identity.account,identity.player,identity.name,identity.room,publicKey);
                 boolean canResume = previous != null && j.has("resumption") && j.get("resumption").getAsBoolean();
                 trace.recordForAttempt(traceAttempt, "CHALLENGE", "RECEIVED", elapsed(connectStarted), null, canResume ? 1 : 0);
                 long authenticationStarted = System.nanoTime();
                 trace.recordForAttempt(traceAttempt, "AUTHENTICATION", "START", -1, null, -1);
                 CompletableFuture<Boolean> authentication;
-                try { authentication = authenticator.authenticate(challenge); }
+                try { authentication = authenticator.authenticate(serverId); }
                 catch (RuntimeException failure) {
                     trace.recordForAttempt(traceAttempt, "AUTHENTICATION", "FAILED", elapsed(authenticationStarted), failure, -1);
                     throw failure;
@@ -347,31 +403,53 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                     trace.recordForAttempt(traceAttempt, "AUTHENTICATION", error != null ? "FAILED" : accepted ? "SUCCESS" : "UNVERIFIED",
                             elapsed(authenticationStarted), error, accepted ? 1 : 0);
                     return accepted;
-                }).thenAccept(online -> {
+                }).thenCompose(online -> {
+                    if(!online || ended.get())return CompletableFuture.completedFuture(new Authentication(false,null));
+                    var binding=new IdentityProof.Binding(announcedSession,identity.player,identity.name,identity.room,publicKey);
+                    long proofStarted=System.nanoTime();
+                    trace.recordForAttempt(traceAttempt,"IDENTITY_PROOF","START",-1,null,-1);
+                    return authenticator.proof(binding,serverId).orTimeout(9,TimeUnit.SECONDS)
+                            .handle((proof,error) -> {
+                                trace.recordForAttempt(traceAttempt,"IDENTITY_PROOF",error==null && proof!=null?"SUCCESS":"FAILED",elapsed(proofStarted),error,-1);
+                                return new Authentication(online && (!authenticator.requiresProof() || error==null && proof!=null),error==null?proof:null);
+                            });
+                }).thenAccept(authenticationResult -> {
                     if (ended.get()) return;
                     JsonObject join = Wire.message("join"); join.addProperty("player", identity.player.toString());
                     join.addProperty("name", identity.name); join.addProperty("accountId", identity.account.toString());
                     join.addProperty("accountName", identity.accountName); join.addProperty("room", identity.room);
-                    join.addProperty("dimension", identity.dimension); join.addProperty("key", Wire.base64(keys.getPublic().getEncoded()));
+                    join.addProperty("dimension", identity.dimension); join.addProperty("key", publicKey);
+                    join.addProperty("authentication",AuthenticationContext.VERSION);
+                    join.addProperty("clientNonce",Wire.base64(clientNonce));
                     if(automaticRoutes && directEnabled)join.addProperty("transports",1);
                     if (canResume) {
                         join.addProperty("previousSession", previous.session.toString());
                         join.addProperty("sessionProof", Wire.base64(SessionProof.sign(previous.secret, previous.session,
                                 identity.player, identity.room, challenge, join.get("key").getAsString())));
                     }
-                    join.addProperty("online", online); send(join);
-                    trace.recordForAttempt(traceAttempt, "JOIN_SENT", "SENT", elapsed(connectStarted), null, online ? 1 : 0);
+                    if(authenticationResult.proof!=null) {
+                        ownIdentityProof=authenticationResult.proof;
+                        join.add("identityProof",authenticationResult.proof);
+                        ownIdentityExpires=IdentityProof.expiresAt(authenticationResult.proof);
+                    }
+                    join.addProperty("online", authenticationResult.online); send(join);
+                    trace.recordForAttempt(traceAttempt, "JOIN_SENT", "SENT", elapsed(connectStarted), null, authenticationResult.online ? 1 : 0);
                 });
             }
             case "welcome" -> {
                 if (session != null) throw new IllegalArgumentException("Duplicate welcome");
                 session = Wire.id(j, "session"); udpKey = Wire.unbase64(Wire.string(j, "udpKey", 64), 32);
+                if (!session.equals(announcedSession))throw new IllegalArgumentException("Voice session changed");
+                if(!j.has("identity") || j.get("identity").getAsInt()!=1)throw new IllegalArgumentException("Peer identity update required");
                 if (udpKey.length != 32) throw new IllegalArgumentException("UDP key");
                 int port = j.get("udpPort").getAsInt();
                 if (port < 1 || port > 65535) throw new IllegalArgumentException("UDP port");
                 // The hostname is the configured relay, never a hostname chosen by another player.
                 relay = new InetSocketAddress(uri.getHost(), port);
-                verified = j.has("verified") && j.get("verified").getAsBoolean();
+                boolean claimedVerified=j.has("verified") && j.get("verified").getAsBoolean();
+                IdentityPolicy.Decision own=claimedVerified?identityPolicy.check(new IdentityProof.Binding(session,identity.player,
+                        identity.name,identity.room,Wire.base64(keys.getPublic().getEncoded())),ownIdentityProof,true).getNow(null):null;
+                verified=own!=null && own.allowed() && own.verified();
                 trace.recordForAttempt(traceAttempt, "WELCOME", verified ? "VERIFIED" : "UNVERIFIED", elapsed(connectStarted), null, -1);
                 candidateExtension = j.has("candidates") && j.get("candidates").getAsBoolean();
                 transportExtension=automaticRoutes && j.has("transports") && j.get("transports").getAsInt()==1;
@@ -383,9 +461,45 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 trace.recordForAttempt(traceAttempt, "CONTROL_CONNECT", "READY", elapsed(connectStarted), null, -1);
                 connected.complete(null); publishNearby(); listener.ready();
             }
+            case "identity" -> acceptIdentity(j);
             case "peers" -> {
                 if (session == null) throw new IllegalArgumentException("Not ready");
                 JsonArray list = j.getAsJsonArray("peers"); if (list.size() > 24) throw new IllegalArgumentException("Peer limit");
+                latestPeers=list.deepCopy();updatePeers();
+            }
+            default -> throw new IllegalArgumentException("Message type");
+        }
+    }
+    private record Authentication(boolean online,JsonObject proof) {}
+    private void acceptIdentity(JsonObject message) {
+        if(session==null)throw new IllegalArgumentException("Not ready");
+        var binding=new IdentityProof.Binding(Wire.id(message,"session"),Wire.id(message,"player"),
+                Wire.string(message,"name",16),Wire.string(message,"room",64),Wire.string(message,"key",128));
+        // Keep an identity across a proximity race: the node sends each proof only
+        // once, and its message may arrive just after the player leaves our range.
+        if(binding.session().equals(session))return;
+        JsonObject proof=message.has("proof")?message.getAsJsonObject("proof").deepCopy():null;
+        if(proof!=null && proof.toString().length()>4096)throw new IllegalArgumentException("Identity proof size");
+        PeerIdentity previous=peerIdentities.get(binding.session());
+        if(previous!=null) {
+            if(!previous.binding.equals(binding) || !Objects.equals(previous.proof,proof))
+                throw new IllegalArgumentException("Peer identity changed");
+            return;
+        }
+        if(peerIdentities.size()>=1024){fail("Refreshing long-lived voice session");return;}
+        CompletableFuture<IdentityPolicy.Decision> checked=identityPolicy.check(binding,proof,
+                message.has("verified") && message.get("verified").getAsBoolean());
+        peerIdentities.put(binding.session(),new PeerIdentity(binding,proof,checked));
+        checked.whenComplete((decision,error) -> {
+            synchronized(this) {
+                if(ended.get())return;
+                trace.recordForAttempt(traceAttempt,"PEER_IDENTITY",error==null && decision!=null && decision.allowed()?"SUCCESS":"REJECTED",-1,error,-1);
+                updatePeers();
+            }
+        });
+    }
+    private void updatePeers() {
+                JsonArray list=latestPeers;
                 Set<UUID> keep = new HashSet<>();
                 for (JsonElement e : list) {
                     JsonObject p = e.getAsJsonObject(); UUID id = Wire.id(p, "session");
@@ -394,9 +508,17 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                     try {
                         Peer peer = knownPeers.get(id);
                         if (peer == null) {
+                            PeerIdentity identity=peerIdentities.get(id);
+                            if(identity==null || !identity.binding.player().equals(player)
+                                    || !identity.binding.name().equals(Wire.string(p,"name",16))
+                                    || !identity.binding.voiceKey().equals(Wire.string(p,"key",128)))continue;
+                            IdentityPolicy.Decision decision=identity.decision.getNow(null);
+                            if(decision==null || !decision.allowed())continue;
                             if (knownPeers.size() >= 1024) { fail("Refreshing long-lived voice session"); return; }
-                            peer = new Peer(p, keys, session); knownPeers.put(id, peer);
+                            long expires=identity.proof==null?Long.MAX_VALUE:IdentityProof.expiresAt(identity.proof);
+                            peer = new Peer(p, keys, session,decision.verified(),expires); knownPeers.put(id, peer);
                         }
+                        if(System.currentTimeMillis()>=peer.identityExpires)continue;
                         if (!peer.publicKey.equals(Wire.string(p, "key", 128)) || !peer.player.equals(player))
                             throw new IllegalArgumentException("Session key changed");
                         List<InetSocketAddress> endpoints = new ArrayList<>();
@@ -418,13 +540,19 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                             catch(IllegalArgumentException ignored) {}
                             peer.tcpCandidates=List.copyOf(addresses);
                         }
+                        String candidateSignature=endpoints.toString()+peer.tcpCandidates;
+                        if(!candidateSignature.equals(peer.loggedCandidates)) {
+                            peer.loggedCandidates=candidateSignature;
+                            trace.network(traceAttempt,ConnectionTrace.Stage.PEER_CANDIDATE,ConnectionTrace.Result.RECEIVED,0,null,trace.detail()
+                                    .peer(id).number(Field.UDP_CANDIDATES,endpoints.size()).number(Field.TCP_CANDIDATES,peer.tcpCandidates.size())
+                                    .flag(Field.VERIFIED,peer.verified));
+                            for(InetSocketAddress endpoint:endpoints)candidate(id,endpoint,Tag.UDP);
+                            for(InetSocketAddress endpoint:peer.tcpCandidates)candidate(id,endpoint,Tag.TCP);
+                        }
                     } catch (IllegalArgumentException invalidPeer) { peers.remove(id); }
                 }
                 for(var entry:peers.entrySet())if(!keep.contains(entry.getKey()))synchronized(entry.getValue()) { entry.getValue().pending.clear(); }
                 peers.keySet().retainAll(keep); if(tcp!=null)tcp.retain(keep); listener.peers(peers());
-            }
-            default -> throw new IllegalArgumentException("Message type");
-        }
     }
     @Override public CompletionStage<?> onBinary(WebSocket socket, ByteBuffer data, boolean last) {
         if (ended.get()) { socket.abort(); return null; }
@@ -443,7 +571,8 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     static String closeMessage(int code, String reason) {
         Set<String> known = Set.of("Connection limit", "Invalid control message", "This player already has a session",
                 "Voice capacity reached", "Remaining slots reserved for verified accounts", "Verified account reclaimed this player",
-                "Account verification failed", "Join timeout", "Slow connection", "Session replaced by reconnect", "Voice heartbeat timed out");
+                "Account verification failed", "Join timeout", "Slow connection", "Session replaced by reconnect", "Voice heartbeat timed out",
+                "Player identity could not be verified", "Voice client update required", "Voice identity expired", "Refreshing long-lived voice session");
         return "Voice service disconnected (" + code + ")" + (reason != null && known.contains(reason) ? ": " + reason : "");
     }
     static ConnectionTrace.Result closeResult(String reason) {
@@ -477,13 +606,14 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         while (!ended.get()) {
             try {
                 DatagramPacket packet = new DatagramPacket(buffer, buffer.length); udp.receive(packet);
-                if (packet.getLength() > Wire.MAX_UDP || session == null) continue;
+                udpReceived.increment();
+                if (packet.getLength() > Wire.MAX_UDP || session == null) {malformed.increment();continue;}
                 byte[] bytes = Arrays.copyOf(buffer, packet.getLength());
                 InetSocketAddress source = (InetSocketAddress) packet.getSocketAddress();
                 if (Stun.isMessage(bytes)) { receiveStun(bytes, source); continue; }
                 if (source.equals(relay)) {
                     Wire.Datagram d = Wire.openDatagram(bytes, udpKey, true);
-                    if (!d.session().equals(session) || !udpReplay.accept(d.sequence())) continue;
+                    if (!d.session().equals(session) || !udpReplay.accept(d.sequence())) {authRejected.increment();continue;}
                     if (d.op() == Wire.CHALLENGE && d.body().length == 16) relayUdp(Wire.CONFIRM, d.body());
                     else if (d.op() == Wire.BOUND) {
                         if (!hasUdp()) {
@@ -496,28 +626,40 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 } else if (directEnabled) receive(Wire.decode(bytes), source);
             } catch (Exception error) {
                 if (udp.isClosed()) return;
-                if (error instanceof IOException) networkFailure(ConnectionTrace.Stage.UDP_READ, error);
+                if (error instanceof IOException) udpFailure(ConnectionTrace.Stage.UDP_READ,error,null);
+                else malformed.increment();
             }
         }
     }
     private void receive(Wire.Frame frame, InetSocketAddress source) {
         Peer peer = peers.get(frame.from());
-        if (peer == null || !nearby.contains(peer.player) || (source != null && !peer.path.permits(source))) return;
+        if(peer==null || !nearby.contains(peer.player)){unknownPeer.increment();return;}
+        if(source!=null && !peer.path.permits(source)){unexpectedSource.increment();return;}
         boolean control = frame.kind() == Wire.PING || frame.kind() == Wire.PONG;
-        if (!(control ? peer.control : peer.receive).take()) return;
-        byte[] plain = peer.crypto.open(frame); if (plain == null) return;
+        if (!(control ? peer.control : peer.receive).take()) {rateRejected.increment();return;}
+        byte[] plain = peer.crypto.open(frame); if (plain == null) {authRejected.increment();return;}
+        if(source!=null)reachability.succeeded(source);
         if (frame.kind() == Wire.PING && plain.length == 16 && source != null) {
             peer.path.authenticatedPing(source, System.nanoTime());
             sendUdp(peer.crypto.seal(Wire.PONG, plain).encode(), source);
         } else if (frame.kind() == Wire.PONG && source != null) {
             peer.path.pong(plain, source, System.nanoTime());
+            long now=System.nanoTime();
+            if(now-peer.lastReplyLog>TimeUnit.SECONDS.toNanos(10) || peer.path.diagnostics(now).replies()<=3) {
+                peer.lastReplyLog=now;
+                trace.network(traceAttempt,ConnectionTrace.Stage.UDP_REPLY,ConnectionTrace.Result.RECEIVED,0,null,
+                        trace.detail().peer(peer.session).endpoint(Field.REMOTE,source)
+                                .number(Field.REPLIES,peer.path.diagnostics(now).replies()).number(Field.RTT_MS,peer.path.diagnostics(now).rttMillis()));
+            }
         } else receiveAudio(peer,frame,plain);
     }
     private void receiveAudio(Peer peer,Wire.Frame frame,byte[] plain) {
+        if(System.currentTimeMillis()>=peer.identityExpires)return;
         if ((frame.kind() == Wire.VOICE || frame.kind() == Wire.END) && plain.length >= 10 && plain.length <= 810) {
             ByteBuffer b = ByteBuffer.wrap(plain); long seq = b.getLong(); int distance = Short.toUnsignedInt(b.getShort());
-            if (seq < 0 || distance < 1 || distance > 32) return;
+            if (seq < 0 || distance < 1 || distance > 32) {invalidAudio.increment();return;}
             byte[] opus = new byte[b.remaining()]; b.get(opus);
+            if(frame.kind()==Wire.END)audioEnds.increment();else{audioReceived.increment();audioBytes.add(opus.length);}
             listener.audio(peer.info(tcp!=null && tcp.ready(peer.session)), seq, distance, opus, frame.kind() == Wire.END);
         }
     }
@@ -541,7 +683,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                     Peer peer=peers.get(frame.from());
                     if(peer!=null && nearby.contains(peer.player) && peer.receive.take())receiveAudio(peer,frame,plain);
                 }
-            });
+            },trace,traceAttempt,reachability);
             trace.recordForAttempt(traceAttempt, "TCP_LISTENER", "READY", elapsed(started), null, -1);
         } catch(IOException error) {
             trace.recordForAttempt(traceAttempt, "TCP_LISTENER", "FAILED", elapsed(started), error, -1);
@@ -554,6 +696,9 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         try {
             hostAddresses=localTest()?List.of(InetAddress.getByName("127.0.0.1")):HostNetworks.publicAddresses();
             if(!localTest()) {
+                String previous=interfaceSignature;
+                interfaceSignature=HostNetworks.traceInterfaces(trace,traceAttempt,previous);
+                if(!previous.isEmpty() && !interfaceSignature.equals(previous))clock.execute(this::networkChanged);
                 List<HostNetworks.Link> links=HostNetworks.links();
                 if(udp!=null) {
                     if(lan==null || lan.isClosed())try {
@@ -562,7 +707,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                     } catch(IOException error) { networkFailure(ConnectionTrace.Stage.LAN_DISCOVERY, error); }
                     else lan.update(links);
                 }
-                if(router==null)router=new RouterMapper(udp==null || udp.isClosed()?0:udp.getLocalPort(),tcp==null?0:tcp.port(),relay.getAddress());
+                if(router==null)router=new RouterMapper(udp==null || udp.isClosed()?0:udp.getLocalPort(),tcp==null?0:tcp.port(),relay.getAddress(),trace,traceAttempt);
                 refreshTcpDiscovery();
             }
             advertisedCandidates="";
@@ -572,6 +717,16 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 if(lan!=null)lan.close(); if(router!=null)router.close(); if(tcp!=null)tcp.close();
             }
         }
+    }
+    private void networkChanged() {
+        if(ended.get())return;
+        long now=System.nanoTime();reachability.changed();mappings.clear();tcpMappings.clear();stunChecks.clear();
+        lastStun=0;advertisedCandidates="";lastTcpDiscovery=0;
+        peers.values().forEach(peer -> peer.path.networkChanged(now));
+        if(tcp!=null)tcp.networkChanged();
+        if(router!=null)router.networkChanged();
+        trace.network(traceAttempt,ConnectionTrace.Stage.NETWORK_SNAPSHOT,ConnectionTrace.Result.READY,0,null,
+                trace.detail().flag(Field.CHANGED,true));
     }
     private void refreshTcpDiscovery() {
         TcpTransport transport=tcp;
@@ -630,6 +785,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     }
     private void tick() {
         if (!ready || ended.get()) return;
+        if(System.currentTimeMillis()>=ownIdentityExpires-60_000){fail("Refreshing voice identity");return;}
         try {
             long now = System.nanoTime();
             boolean available = hasUdp();
@@ -645,7 +801,12 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                     if (now - lastStun > TimeUnit.SECONDS.toNanos(10)) {
                         lastStun = now;
                         for (var target : stunServers) {
+                            StunCheck prior=stunChecks.get(target);
+                            if(prior!=null)trace.network(traceAttempt,ConnectionTrace.Stage.STUN_CHECK,ConnectionTrace.Result.TIMEOUT,elapsed(prior.at),null,
+                                    trace.detail().endpoint(Field.REMOTE,target));
                             byte[] nonce = Wire.random(12); stunChecks.put(target, new StunCheck(nonce, now));
+                            stunSent.increment();
+                            trace.network(traceAttempt,ConnectionTrace.Stage.STUN_CHECK,ConnectionTrace.Result.SENT,0,null,trace.detail().endpoint(Field.REMOTE,target));
                             sendUdp(Stun.request(nonce), target);
                         }
                     }
@@ -655,8 +816,16 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 if (!check.isEmpty()) Collections.rotate(check, probeCursor++ % check.size());
                 for (Peer p : check) {
                     if(udp!=null && !udp.isClosed()) {
-                        DirectPath.Probe probe = p.path.probe(now, probeBudget::take);
-                        if (probe != null) sendUdp(p.crypto.seal(Wire.PING, probe.nonce()).encode(), probe.target());
+                        DirectPath.Probe probe = p.path.probe(now, probeBudget::take,target -> reachability.permits(target,now));
+                        if (probe != null) {
+                            boolean sent=sendUdp(p.crypto.seal(Wire.PING, probe.nonce()).encode(), probe.target());
+                            if(p.path.checks()<=4 || now-p.lastCheckLog>TimeUnit.SECONDS.toNanos(10)) {
+                                p.lastCheckLog=now;
+                                trace.network(traceAttempt,ConnectionTrace.Stage.UDP_CHECK,sent?ConnectionTrace.Result.SENT:ConnectionTrace.Result.FAILED,0,null,
+                                        trace.detail().peer(p.session).endpoint(Field.REMOTE,probe.target()).number(Field.CHECKS,p.path.checks())
+                                                .flag(Field.PREDICTED,probe.predicted()));
+                            }
+                        }
                     }
                 }
                 if(lan!=null && now-lastLan>TimeUnit.SECONDS.toNanos(2)) {
@@ -686,6 +855,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
             }
             int direct = (int) peers().stream().filter(PeerInfo::direct).count();
             if (direct != reportedDirect) { reportedDirect = direct; listener.peers(peers()); }
+            networkSummary(now,false);
         } catch (Exception error) { networkFailure(ConnectionTrace.Stage.NETWORK_TICK, error); }
     }
     private boolean localTest() { return uri.getHost().equals("127.0.0.1"); }
@@ -705,7 +875,11 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         if (check == null || System.nanoTime() - check.at > TimeUnit.SECONDS.toNanos(4)) return;
         InetSocketAddress mapped = Stun.mapped(bytes, check.nonce);
         if (!(Endpoints.isPublic(mapped.getAddress()) || (localTest() && mapped.getAddress().isLoopbackAddress()))) return;
-        if (stunChecks.remove(source, check)) mappings.put(source, new Mapping(mapped, System.nanoTime()));
+        if (stunChecks.remove(source, check)) {
+            Mapping previous=mappings.put(source, new Mapping(mapped, System.nanoTime()));stunReceived.increment();
+            trace.network(traceAttempt,ConnectionTrace.Stage.STUN_MAPPING,ConnectionTrace.Result.SUCCESS,elapsed(check.at),null,trace.detail()
+                    .endpoint(Field.REMOTE,source).endpoint(Field.MAPPED,mapped).flag(Field.CHANGED,previous!=null && !previous.endpoint.equals(mapped)));
+        }
     }
     private void publishCandidates(long now) {
         LinkedHashSet<InetSocketAddress> endpoints = new LinkedHashSet<>();
@@ -713,6 +887,9 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
         if(router!=null)endpoints.addAll(router.candidates(false));
         mappings.values().stream().filter(m -> now - m.at < TimeUnit.SECONDS.toNanos(30))
                 .map(Mapping::endpoint).sorted(Comparator.comparing(InetSocketAddress::toString)).forEach(endpoints::add);
+        // The peer already receives this endpoint in ip/port. Keep all four extra slots useful.
+        Mapping primary=mappings.get(relay);
+        if(hasUdp() && primary!=null && now-primary.at<TimeUnit.SECONDS.toNanos(30))endpoints.remove(primary.endpoint);
         JsonArray array = new JsonArray(); endpoints.stream().limit(4).forEach(e -> array.add(Endpoints.write(e)));
         JsonArray tcpArray=new JsonArray();
         if(tcp!=null) {
@@ -734,8 +911,73 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     }
     private boolean sendUdp(byte[] bytes, InetSocketAddress target) {
         if (udp == null || target == null || ended.get()) return false;
-        try { udp.send(new DatagramPacket(bytes, bytes.length, target)); return true; }
-        catch (IOException error) { networkFailure(ConnectionTrace.Stage.UDP_SEND, error); return false; }
+        if(!reachability.permits(target,System.nanoTime()))return false;
+        try { udp.send(new DatagramPacket(bytes, bytes.length, target));udpSent.increment(); return true; }
+        catch (IOException error) { reachability.failed(target,error,System.nanoTime());udpSendFailures.increment();udpFailure(ConnectionTrace.Stage.UDP_SEND,error,target);return false; }
+    }
+    private void candidate(UUID peer,InetSocketAddress endpoint,Tag transport) {
+        trace.network(traceAttempt,ConnectionTrace.Stage.PEER_CANDIDATE,ConnectionTrace.Result.READY,0,null,
+                trace.detail().peer(peer).tag(Field.TRANSPORT,transport).endpoint(Field.REMOTE,endpoint));
+    }
+    private void udpFailure(ConnectionTrace.Stage stage,Throwable error,InetSocketAddress target) {
+        long now=System.nanoTime();IoFailure key=new IoFailure(stage,target);
+        synchronized(lastIoFailure) {
+            Long last=lastIoFailure.get(key);if(last!=null && now-last<TimeUnit.SECONDS.toNanos(5))return;
+            if(lastIoFailure.size()>=128 && !lastIoFailure.containsKey(key))lastIoFailure.remove(lastIoFailure.keySet().iterator().next());
+            lastIoFailure.put(key,now);
+        }
+        trace.network(traceAttempt,stage,ConnectionTrace.Result.FAILED,-1,error,trace.detail().tag(Field.TRANSPORT,Tag.UDP)
+                .endpoint(Field.LOCAL,udp==null?null:(InetSocketAddress)udp.getLocalSocketAddress()).endpoint(Field.REMOTE,target));
+    }
+    private void networkSummary(long now,boolean force) {
+        boolean due=force || now-lastNetworkSummary>=TimeUnit.SECONDS.toNanos(10);
+        for(Peer peer:peers.values()) {
+            var stats=peer.path.diagnostics(now);InetSocketAddress selected=peer.path.selected(now);
+            var tcpStats=tcp==null?null:tcp.diagnostics(peer.session);
+            boolean tcpReady=tcpStats!=null && tcpStats.ready();
+            Tag route=selected!=null && udp!=null && !udp.isClosed()?(HostNetworks.privateAddress(selected.getAddress())?Tag.LAN_UDP:Tag.DIRECT_UDP)
+                    :tcpReady?Tag.DIRECT_TCP:hasUdp()?Tag.VPS_UDP:Tag.VPS_WSS;
+            boolean changed=route!=peer.loggedRoute;
+            if(!due && !changed)continue;
+            var crypto=peer.crypto.openDiagnostics();
+            peer.loggedRoute=route;
+            Tag reason=selected!=null || tcpReady?Tag.DIRECT_READY:!directEnabled?Tag.DISABLED
+                    :stats.candidates()==0 && peer.tcpCandidates.isEmpty()?Tag.NO_CANDIDATES
+                    :stats.expiredChecks()>0?Tag.NO_CONFIRMED_UDP:Tag.CHECKS_PENDING;
+            trace.network(traceAttempt,changed?ConnectionTrace.Stage.PATH_CHANGE:ConnectionTrace.Stage.PEER_PATH,
+                    changed?ConnectionTrace.Result.SUCCESS:ConnectionTrace.Result.RECEIVED,0,null,trace.detail().peer(peer.session)
+                    .tag(Field.ROUTE,route).tag(Field.REASON,reason).endpoint(Field.REMOTE,selected)
+                    .number(Field.UDP_CANDIDATES,stats.candidates()).number(Field.CONFIRMED,stats.confirmed())
+                    .number(Field.CHECKS,stats.checks()).number(Field.REPLIES,stats.replies()).number(Field.EXPIRED,stats.expiredChecks())
+                    .number(Field.PREDICTED_CHECKS,stats.predictedChecks()).number(Field.PREDICTED_REPLIES,stats.predictedReplies())
+                    .number(Field.RTT_MS,stats.rttMillis()).number(Field.TCP_CANDIDATES,peer.tcpCandidates.size())
+                    .number(Field.ATTEMPTS,tcpStats==null?0:tcpStats.attempts()).number(Field.FAILURES,tcpStats==null?0:tcpStats.failures())
+                    .flag(Field.TCP_READY,tcpReady).flag(Field.VERIFIED,peer.verified)
+                    .number(Field.CRYPTO_WRONG_SESSION,crypto.wrongSession()).number(Field.CRYPTO_AUTH_FAILURES,crypto.authentication())
+                    .number(Field.CRYPTO_REPLAY,crypto.replay()));
+            if(due)for(var candidate:peer.path.candidateDiagnostics(now))
+                trace.network(traceAttempt,ConnectionTrace.Stage.UDP_CHECK,candidate.confirmed()?ConnectionTrace.Result.READY:
+                        candidate.expiredChecks()>0?ConnectionTrace.Result.TIMEOUT:ConnectionTrace.Result.PENDING,0,null,
+                        trace.detail().peer(peer.session).endpoint(Field.REMOTE,candidate.endpoint()).number(Field.CHECKS,candidate.checks())
+                                .number(Field.REPLIES,candidate.replies()).number(Field.EXPIRED,candidate.expiredChecks())
+                                .flag(Field.CONFIRMED,candidate.confirmed()).number(Field.RTT_MS,candidate.rttMillis())
+                                .number(Field.SINCE_CHECK_MS,candidate.sinceCheckMillis()).number(Field.SINCE_REPLY_MS,candidate.sinceReplyMillis()));
+        }
+        if(!due)return;lastNetworkSummary=now;
+        var net=connectionDiagnostics();
+        var routing=reachability.diagnostics(now);
+        trace.network(traceAttempt,ConnectionTrace.Stage.NETWORK_SNAPSHOT,ConnectionTrace.Result.RECEIVED,0,null,trace.detail()
+                .number(Field.COUNT,peers.size()).flag(Field.UDP_BOUND,hasUdp()).number(Field.IPV4,net.publicIPv4())
+                .number(Field.IPV6,net.publicIPv6()).flag(Field.MAPPING_VARIES,net.mappingVaries()).number(Field.GATEWAYS,net.gateways())
+                .flag(Field.IPV6_PAUSED,routing.ipv6Paused()).number(Field.PAUSED_DESTINATIONS,routing.pausedDestinations())
+                .number(Field.UDP_MAPPINGS,net.udpMappings()).number(Field.TCP_MAPPINGS,net.tcpMappings()).number(Field.FAILURES,net.mappingFailures())
+                .number(Field.DIRECT_UDP,directUdpVoice.get()).number(Field.DIRECT_TCP,directTcpVoice.get()).number(Field.RELAY,relayedVoice.get())
+                .number(Field.UDP_SENT,udpSent.sum()).number(Field.UDP_RECEIVED,udpReceived.sum()).number(Field.UDP_SEND_FAILURES,udpSendFailures.sum())
+                .number(Field.STUN_REQUESTS,stunSent.sum()).number(Field.STUN_REPLIES,stunReceived.sum()).number(Field.UNKNOWN_PEER,unknownPeer.sum())
+                .number(Field.UNEXPECTED_SOURCE,unexpectedSource.sum()).number(Field.AUTH_REJECTED,authRejected.sum())
+                .number(Field.RATE_REJECTED,rateRejected.sum()).number(Field.MALFORMED,malformed.sum())
+                .number(Field.AUDIO_RECEIVED,audioReceived.sum()).number(Field.AUDIO_BYTES,audioBytes.sum())
+                .number(Field.AUDIO_END,audioEnds.sum()).number(Field.INVALID_AUDIO,invalidAudio.sum()));
     }
     private synchronized void send(JsonObject j) {
         WebSocket socket = ws; if (socket == null || ended.get()) return;
@@ -753,6 +995,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private void fail(String reason) { fail(reason, null); }
     private synchronized void fail(String reason, Throwable cause) {
         if (!ended.compareAndSet(false, true)) return;
+        if(ready)try{networkSummary(System.nanoTime(),true);}catch(RuntimeException ignored){}
         if(!ready && Set.of("Cannot connect to voice service","Voice handshake timed out","Voice connection failed","Voice control send failed").contains(reason))
             NodeSelection.failed(uri);
         trace.recordForAttempt(traceAttempt, "SESSION_CLOSED", reason.equals("Voice session closed") ? "CLOSED"

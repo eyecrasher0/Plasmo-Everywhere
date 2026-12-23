@@ -51,11 +51,11 @@ final class UpnpGateway implements AutoCloseable {
                 if(location!=null)break;
             }
         }
-        if(location==null)throw new IOException("No local IGD");
+        if(location==null)throw new NetworkDetail.Fault(NetworkDetail.FaultCode.NO_UPNP_GATEWAY);
         var probe=new UpnpGateway(gateway.address(),gateway.link().address(),location,"",owner);
         try {
             var description=probe.request(HttpRequest.newBuilder(location).GET());
-            if(description.status()!=200)throw new IOException("IGD description");
+            if(description.status()!=200)throw new NetworkDetail.Fault(NetworkDetail.FaultCode.UPNP_DESCRIPTION_STATUS,description.status(),protocolCode(description));
             URI base=location; String declared=text(description.xml(),"URLBase");
             if(!declared.isBlank())base=localUri(URI.create(declared),gateway.address());
             NodeList services=description.xml().getElementsByTagNameNS("*","service");
@@ -66,38 +66,38 @@ final class UpnpGateway implements AutoCloseable {
                 URI control=localUri(base.resolve(text(element,"controlURL")),gateway.address());
                 return new UpnpGateway(gateway.address(),gateway.link().address(),control,kind,owner);
             }
-            throw new IOException("No mapping service");
+            throw new NetworkDetail.Fault(NetworkDetail.FaultCode.NO_MAPPING_SERVICE);
         } finally { probe.close(); }
     }
     MappingProtocol.Lease map(int internal,boolean tcp,Entry previous) throws Exception {
         String protocol=tcp?"TCP":"UDP";
         Reply address=soap("GetExternalIPAddress",Map.of());
-        if(address.status()!=200)throw new IOException("IGD public address response");
+        if(address.status()!=200)throw new NetworkDetail.Fault(NetworkDetail.FaultCode.UPNP_ADDRESS_STATUS,address.status(),protocolCode(address));
         String external=address.value("NewExternalIPAddress");
-        if(!external.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))throw new IOException("IGD public address");
+        if(!external.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))throw new NetworkDetail.Fault(NetworkDetail.FaultCode.INVALID_EXTERNAL_ADDRESS);
         InetAddress publicIp=InetAddress.getByName(external);
-        if(!Endpoints.isPublic(publicIp))throw new IOException("IGD is behind another NAT");
+        if(!Endpoints.isPublic(publicIp))throw new NetworkDetail.Fault(NetworkDetail.FaultCode.NON_PUBLIC_EXTERNAL_ADDRESS);
         int port=previous==null?internal:previous.port();
         boolean any=previous==null && service.endsWith(":2");
         if(!any) {
             Reply existing=specific(port,protocol);
             if(existing.value("errorCode").equals("714")) { /* unused port */ }
-            else if(!owned(existing,internal))throw new IOException("Port belongs to another application");
+            else if(!owned(existing,internal))throw new NetworkDetail.Fault(NetworkDetail.FaultCode.PORT_OWNERSHIP_CONFLICT,existing.status(),protocolCode(existing));
         }
         Map<String,String> args=new LinkedHashMap<>();
         args.put("NewRemoteHost",""); args.put("NewExternalPort",Integer.toString(port)); args.put("NewProtocol",protocol);
         args.put("NewInternalPort",Integer.toString(internal)); args.put("NewInternalClient",local.getHostAddress());
         args.put("NewEnabled","1"); args.put("NewPortMappingDescription",owner); args.put("NewLeaseDuration","120");
         Reply added=soap(any?"AddAnyPortMapping":"AddPortMapping",args);
-        if(added.status()!=200 || !added.value("errorCode").isBlank())throw new IOException("IGD refused finite lease");
+        if(added.status()!=200 || !added.value("errorCode").isBlank())throw new NetworkDetail.Fault(NetworkDetail.FaultCode.UPNP_MAPPING_REJECTED,added.status(),protocolCode(added));
         if(any)port=Integer.parseInt(added.value("NewReservedPort"));
         if(port<1 || port>65535)throw new IOException("IGD mapped port");
         Reply confirmed=specific(port,protocol);
-        if(!owned(confirmed,internal))throw new IOException("IGD ownership confirmation");
+        if(!owned(confirmed,internal))throw new NetworkDetail.Fault(NetworkDetail.FaultCode.UPNP_OWNERSHIP_CONFIRMATION,confirmed.status(),protocolCode(confirmed));
         int seconds=Integer.parseInt(confirmed.value("NewLeaseDuration"));
         if(seconds<30 || seconds>3600) {
             delete(new Entry(port,internal,local.getHostAddress(),owner,seconds),tcp);
-            throw new IOException("IGD did not retain finite lease");
+            throw new NetworkDetail.Fault(NetworkDetail.FaultCode.FINITE_LEASE_UNAVAILABLE);
         }
         return new MappingProtocol.Lease(new InetSocketAddress(publicIp,port),Math.min(seconds,3600));
     }
@@ -110,6 +110,9 @@ final class UpnpGateway implements AutoCloseable {
     }
     private Reply specific(int port,String protocol) throws Exception {
         return soap("GetSpecificPortMappingEntry",Map.of("NewRemoteHost","","NewExternalPort",Integer.toString(port),"NewProtocol",protocol));
+    }
+    private static int protocolCode(Reply reply) {
+        String value=reply.value("errorCode");return value.matches("[0-9]{1,5}")?Integer.parseInt(value):-1;
     }
     private boolean owned(Reply reply,int internal) {
         return reply.status()==200 && reply.value("NewInternalClient").equals(local.getHostAddress())

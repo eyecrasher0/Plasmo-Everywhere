@@ -8,7 +8,7 @@ plugins {
 
 allprojects {
     group = 'dev.eyecrasher.everywhere'
-    version = '1.0.0-beta.3'
+    version = '1.0.0-beta.4'
     repositories { mavenCentral() }
 }
 
@@ -17,10 +17,10 @@ allprojects {
 def releaseInputs = files(
         'build.gradle', 'settings.gradle', 'gradle.properties', 'gradlew', 'gradlew.bat',
         'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties',
-        'core/build.gradle', 'relay/build.gradle',
+        'core/build.gradle',
         'LICENSE', 'licenses/NOTICE.md', 'artwork/icon.png',
         fileTree('licenses') { include '*.txt' },
-        fileTree('core/src/main'), fileTree('src/main'), fileTree('relay/src/main'))
+        fileTree('core/src/main'), fileTree('src/main'))
 def buildInfo = layout.buildDirectory.file('generated/release/build.json')
 tasks.register('writeBuildInfo') {
     inputs.files(releaseInputs).withPropertyName('releaseInputs').withPathSensitivity(PathSensitivity.RELATIVE)
@@ -84,7 +84,7 @@ tasks.register('verifyClientState', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'dev.eyecrasher.everywhere.fabric.ClientStateTest'
 }
-// Executable main-based checks are wired into check below, as in core and relay.
+// Executable main-based checks are wired into check below, as in core.
 tasks.named('test') { enabled = false }
 check.dependsOn verifyClientState
 loom {
@@ -128,7 +128,7 @@ if (project.hasProperty('smokeTest')) {
 }
 
 // A version folder is a complete project, including its shared modules and checks.
-tasks.named('build') { dependsOn ':core:build', ':relay:build' }
+tasks.named('build') { dependsOn ':core:build' }
 
 shadowJar {
     from(rootProject.file('LICENSE'))

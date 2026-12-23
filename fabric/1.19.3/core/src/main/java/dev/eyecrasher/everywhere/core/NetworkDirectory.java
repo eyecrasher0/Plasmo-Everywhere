@@ -156,7 +156,7 @@ public final class NetworkDirectory {
         ConnectionTrace.Stage stage = endpointStage(index, "");
         trace.recordForAttempt(attempt, stage, ConnectionTrace.Result.START, -1, null, index);
         var request=HttpRequest.newBuilder(URI.create(directory+"?room="+room)).timeout(Duration.ofSeconds(6))
-                .header("Accept","application/json").GET().build();
+                .header("Accept","application/json").header(AuthenticationContext.HEADER,AuthenticationContext.HEADER_VALUE).GET().build();
         TlsFallback fallback = new TlsFallback(http, trace, endpointStage(index, "_TLS"), attempt);
         CompletableFuture<HttpResponse<byte[]>> pending = fallback.get(request, info -> new LimitedBody());
         CompletableFuture<Route> result = new CompletableFuture<>();

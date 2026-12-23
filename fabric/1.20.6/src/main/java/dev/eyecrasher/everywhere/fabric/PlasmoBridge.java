@@ -48,8 +48,8 @@ final class PlasmoBridge implements ServerConnection, ClientPacketTcpHandler {
     }
     void initialize() throws Exception {
         var codec = new su.plo.voice.proto.data.audio.codec.CodecInfo("opus", Map.of("mode","VOIP","bitrate","32000"));
-        var line = new VoiceSourceLine("proximity", "pv.activation.proximity", "plasmovoice:textures/icons/speaker.png", 1.0, 1, null);
-        var activation = new VoiceActivation("proximity", "pv.activation.proximity", "plasmovoice:textures/icons/microphone.png",
+        var line = new VoiceSourceLine("proximity", "plasmo_everywhere.activation.proximity", "plasmovoice:textures/icons/speaker.png", 1.0, 1, null);
+        var activation = new VoiceActivation("proximity", "plasmo_everywhere.activation.proximity", "plasmovoice:textures/icons/microphone.png",
                 List.of(8,16,32), 16, true, false, true, null, 1);
         ConfigPacket packet = new ConfigPacket(serverId, new CaptureInfo(48000, 800, codec), null,
                 Set.of(line), Set.of(activation), Map.of());

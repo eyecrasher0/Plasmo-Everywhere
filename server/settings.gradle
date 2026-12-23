@@ -1,0 +1,2 @@
+rootProject.name = 'plasmo-everywhere-server'
+include 'core'

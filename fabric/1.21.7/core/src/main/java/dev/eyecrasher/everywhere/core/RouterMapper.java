@@ -6,6 +6,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.function.*;
+import dev.eyecrasher.everywhere.core.NetworkDetail.Field;
+import dev.eyecrasher.everywhere.core.NetworkDetail.Tag;
 
 /** Best-effort background PCP, NAT-PMP and UPnP. Only this process's own UDP/TCP ports. */
 final class RouterMapper implements AutoCloseable {
@@ -27,6 +29,8 @@ final class RouterMapper implements AutoCloseable {
     private final int gatewayPort;
     private final Supplier<List<HostNetworks.Gateway>> gatewayProvider;
     private final LongSupplier clock;
+    private final ConnectionTrace trace;
+    private final int traceAttempt;
     private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor(r -> {
         var t=new Thread(r,"everywhere-router"); t.setDaemon(true); return t;
     });
@@ -38,15 +42,22 @@ final class RouterMapper implements AutoCloseable {
     private final String owner="PlasmoEverywhere-"+UUID.randomUUID().toString().substring(0,8);
     private long discoverAt;
     RouterMapper(int udpPort,int tcpPort,InetAddress destination) {
+        this(udpPort,tcpPort,destination,new ConnectionTrace(),0);
+    }
+    RouterMapper(int udpPort,int tcpPort,InetAddress destination,ConnectionTrace trace,int attempt) {
         this(udpPort,tcpPort,() -> {
             InetAddress source=HostNetworks.sourceFor(destination);
             return HostNetworks.gateways(HostNetworks.links()).stream().filter(gateway -> gateway.link().address().equals(source)).toList();
-        },5351,System::nanoTime);
+        },5351,System::nanoTime,trace,attempt);
     }
     // Local fixture injects its gateway/clock; production always reads the OS default gateway.
     RouterMapper(int udpPort,int tcpPort,Supplier<List<HostNetworks.Gateway>> gateways,int gatewayPort,LongSupplier clock) {
+        this(udpPort,tcpPort,gateways,gatewayPort,clock,new ConnectionTrace(),0);
+    }
+    private RouterMapper(int udpPort,int tcpPort,Supplier<List<HostNetworks.Gateway>> gateways,int gatewayPort,LongSupplier clock,ConnectionTrace trace,int attempt) {
         this.udpPort=udpPort; this.tcpPort=tcpPort;
         this.gatewayProvider=gateways; this.gatewayPort=gatewayPort; this.clock=clock;
+        this.trace=trace;this.traceAttempt=attempt;
         worker.scheduleWithFixedDelay(this::tick,0,5,TimeUnit.SECONDS);
     }
     List<InetSocketAddress> candidates(boolean tcp) {
@@ -62,6 +73,10 @@ final class RouterMapper implements AutoCloseable {
         return new Diagnostics(gatewayCount,(int)active.stream().filter(m -> !m.tcp).count(),
                 (int)active.stream().filter(m -> m.tcp).count(),methods,failures.sum());
     }
+    void networkChanged() {
+        if(!closed.get())try { worker.execute(() -> { discoverAt=0;tick(); }); }
+        catch(RejectedExecutionException ignored) {}
+    }
     private void tick() {
         if(closed.get())return;
         try {
@@ -70,6 +85,8 @@ final class RouterMapper implements AutoCloseable {
                 discoverAt=now+TimeUnit.SECONDS.toNanos(60);
                 var gateways=gatewayProvider.get();
                 gatewayCount=gateways.size();
+                trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.START,0,null,
+                        trace.detail().tag(Field.OPERATION,Tag.DISCOVER).number(Field.GATEWAYS,gatewayCount));
                 for(var old:List.copyOf(mappings))if(!gateways.contains(old.gateway)) {
                     mappings.remove(old); remove(old);
                 }
@@ -100,7 +117,10 @@ final class RouterMapper implements AutoCloseable {
                     }
                 }
             }
-        } catch(Exception ignored) { /* A router is optional; direct checks and relay remain available. */ }
+        } catch(Exception error) {
+            trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.FAILED,-1,error,
+                    trace.detail().tag(Field.OPERATION,Tag.DISCOVER));
+        }
     }
     private void create(Mapping mapping) throws Exception {
         if(closed.get())throw new IOException("Closed");
@@ -112,15 +132,44 @@ final class RouterMapper implements AutoCloseable {
             mapping.method=Method.PMP; renew(mapping); return;
         } catch(Exception ignored) {}
         if(closed.get())throw new IOException("Closed");
-        mapping.upnp=UpnpGateway.discover(mapping.gateway,owner);
-        mapping.method=Method.UPNP; renew(mapping);
+        mapping.method=Method.UPNP;
+        long started=System.nanoTime();
+        trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.START,0,null,
+                details(mapping).tag(Field.OPERATION,Tag.DISCOVER));
+        try{mapping.upnp=UpnpGateway.discover(mapping.gateway,owner);}
+        catch(Exception error){trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.FAILED,
+                elapsed(started),error,details(mapping).tag(Field.OPERATION,Tag.DISCOVER));throw error;}
+        renew(mapping);
     }
     private void renew(Mapping mapping) throws Exception {
+        long started=System.nanoTime();
+        trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.START,0,null,details(mapping).tag(Field.OPERATION,Tag.RENEW));
+        try {
+            renewLease(mapping);
+            trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.SUCCESS,elapsed(started),null,
+                    details(mapping).tag(Field.OPERATION,Tag.RENEW).endpoint(Field.MAPPED,mapping.lease.external()).number(Field.LIFETIME,mapping.lease.seconds()));
+        }catch(Exception error) {
+            trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.FAILED,elapsed(started),error,
+                    details(mapping).tag(Field.OPERATION,Tag.RENEW));throw error;
+        }
+    }
+    private NetworkDetail details(Mapping mapping) {
+        NetworkDetail result=trace.detail().tag(Field.TRANSPORT,mapping.tcp?Tag.TCP:Tag.UDP)
+                .tag(Field.METHOD,mapping.method==Method.PCP?Tag.PCP:mapping.method==Method.PMP?Tag.NAT_PMP:Tag.UPNP)
+                .number(Field.PREFERRED_PORT,mapping.internal);
+        // UPnP uses SSDP and HTTP sockets, not PCP's 5351 or the voice socket's source port.
+        if(mapping.method!=Method.UPNP)result.endpoint(Field.REMOTE,new InetSocketAddress(mapping.gateway.address(),gatewayPort));
+        return result;
+    }
+    private static long elapsed(long started){return TimeUnit.NANOSECONDS.toMillis(Math.max(0,System.nanoTime()-started));}
+    private void renewLease(Mapping mapping) throws Exception {
         int external=mapping.lease==null?0:mapping.lease.external().getPort();
         MappingProtocol.Lease next;
         if(mapping.method==Method.PCP) {
             byte[] request=MappingProtocol.pcp(mapping.gateway.link().address(),mapping.internal,mapping.tcp,mapping.nonce,external,120);
             byte[] response=exchange(mapping.gateway,request);
+            if(response.length>=4)trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.RECEIVED,0,null,
+                    details(mapping).number(Field.RESULT_CODE,response[3]&255));
             try { next=MappingProtocol.pcpReply(response,mapping.internal,mapping.tcp,mapping.nonce); }
             catch(IllegalArgumentException e) {
                 // A malformed successful reply can still have allocated our own nonce/port.
@@ -131,6 +180,8 @@ final class RouterMapper implements AutoCloseable {
         } else if(mapping.method==Method.PMP) {
             var address=MappingProtocol.pmpAddress(exchange(mapping.gateway,new byte[]{0,0}));
             byte[] response=exchange(mapping.gateway,MappingProtocol.pmp(mapping.internal,mapping.tcp,external,120));
+            if(response.length>=4)trace.network(traceAttempt,ConnectionTrace.Stage.ROUTER_MAPPING,ConnectionTrace.Result.RECEIVED,0,null,
+                    details(mapping).number(Field.RESULT_CODE,((response[2]&255)<<8)|(response[3]&255)));
             try { next=MappingProtocol.pmpReply(response,mapping.internal,mapping.tcp,address); }
             catch(IllegalArgumentException e) {
                 if(response.length>=4 && response[0]==0 && response[2]==0 && response[3]==0)

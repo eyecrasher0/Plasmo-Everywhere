@@ -6,4 +6,4 @@ pluginManagement {
     }
 }
 rootProject.name='plasmo-everywhere-neoforge'
-include 'core', 'relay'
+include 'core'

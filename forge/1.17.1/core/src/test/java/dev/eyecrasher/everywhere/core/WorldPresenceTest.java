@@ -11,6 +11,13 @@ final class WorldPresenceTest {
         var sb=new WorldPresence.Snapshot(b,dim,world,120,pb,Map.of(a,pa));
         require(WorldPresence.matches(sa,sb) && WorldPresence.matches(sb,sa),"Mutual observations must match symmetrically");
         require(sa.equals(WorldPresence.read(WorldPresence.write(sa))),"Presence wire roundtrip");
+        var coarse=new WorldPresence.Point(1,0.123456,80.99999,-0.123456);
+        require(coarse.x()==0 && coarse.y()==80 && coarse.z()==-1,"Only block precision may leave the client");
+        var boundaryA=new WorldPresence.Snapshot(a,dim,world,100,new WorldPresence.Point(1,-0.01,80.99,0.01),
+                Map.of(b,new WorldPresence.Point(2,3.99,80.01,-0.01)));
+        var boundaryB=new WorldPresence.Snapshot(b,dim,world,102,new WorldPresence.Point(2,4.01,79.99,0.01),
+                Map.of(a,new WorldPresence.Point(1,0.01,81.01,-0.01)));
+        require(WorldPresence.matches(boundaryA,boundaryB),"Block boundaries preserve interpolation tolerance");
         require(!WorldPresence.matches(sa,new WorldPresence.Snapshot(b,dim,WorldPresence.fingerprint(124,dim),120,pb,Map.of(a,pa))),"Different worlds");
         require(!WorldPresence.matches(sa,new WorldPresence.Snapshot(b,"minecraft:the_nether",world,120,pb,Map.of(a,pa))),"Different dimensions");
         require(!WorldPresence.matches(sa,new WorldPresence.Snapshot(b,dim,world,300,pb,Map.of(a,pa))),"Different world clocks");

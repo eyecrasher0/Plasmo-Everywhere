@@ -7,4 +7,4 @@ pluginManagement {
     }
 }
 rootProject.name = 'plasmo-everywhere-forge'
-include 'core', 'relay'
+include 'core'

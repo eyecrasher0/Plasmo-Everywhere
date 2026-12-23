@@ -4,12 +4,16 @@ import java.net.InetSocketAddress;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /** Per-peer connectivity checks; called only after signaling / packet authentication. */
 final class DirectPath {
-    record Probe(InetSocketAddress target, byte[] nonce) {}
-    record Diagnostics(int candidates, int confirmed, long checks, long replies, long expiredChecks, int rttMillis) {}
-    private record Pending(InetSocketAddress target, long at) {}
+    record Probe(InetSocketAddress target, byte[] nonce, boolean predicted) {}
+    record Diagnostics(int candidates, int confirmed, long checks, long replies, long expiredChecks, int rttMillis,
+                       long predictedChecks,long predictedReplies) {}
+    record CandidateDiagnostics(InetSocketAddress endpoint,long checks,long replies,long expiredChecks,boolean confirmed,
+                                int rttMillis,long sinceCheckMillis,long sinceReplyMillis) {}
+    private record Pending(InetSocketAddress target, long at, boolean predicted) {}
     private static final long CONSENT = TimeUnit.SECONDS.toNanos(3);
     private static final long CHECK_TIMEOUT = TimeUnit.SECONDS.toNanos(8);
     private static final long HEARTBEAT = TimeUnit.SECONDS.toNanos(1);
@@ -19,6 +23,7 @@ final class DirectPath {
     private static final class Candidate {
         long checkedAt, pongAt, rtt;
         boolean checked, confirmed;
+        long checks,replies,expired;
         boolean fresh(long now) { return confirmed && now - pongAt >= 0 && now - pongAt < CONSENT; }
         boolean due(long now, long interval) { return !checked || now - checkedAt >= interval; }
     }
@@ -30,12 +35,17 @@ final class DirectPath {
     private InetSocketAddress selected, learned;
     private long startedAt, checks, replies, expiredChecks, exploredAt, evaluatedAt;
     private boolean explored, evaluated;
+    private List<InetSocketAddress> predictions=List.of();
+    private int predictionCursor, predictionTries;
+    private long predictionAt, predictionCheckAt, predictedChecks, predictedReplies;
+    private boolean predictionChecked, wasActive;
 
     synchronized void candidates(Collection<InetSocketAddress> endpoints, long now) {
         Set<InetSocketAddress> next = new LinkedHashSet<>(endpoints);
         if (next.size() > 5) throw new IllegalArgumentException("Candidate limit");
         if (next.equals(announced)) return;
         announced = Set.copyOf(next); startedAt = now; explored = false; evaluated = false;
+        predictions=PortPrediction.candidates(next); restart(now);
         if (learned != null && !permits(learned, now)) learned = null;
         if (selected != null && !permits(selected, now)) selected = null;
         if (selected != null && !announced.contains(selected)) learned = selected;
@@ -43,6 +53,15 @@ final class DirectPath {
         next.forEach(e -> candidates.computeIfAbsent(e, ignored -> new Candidate()));
         pending.entrySet().removeIf(e -> !permits(e.getValue().target, now));
         trim();
+    }
+
+    synchronized void networkChanged(long now) {
+        restart(now);startedAt=now;
+        candidates.values().forEach(c -> { if(!c.fresh(now))c.checked=false; });
+        explored=false;evaluated=false;
+    }
+    private void restart(long now) {
+        predictionAt=now+TimeUnit.SECONDS.toNanos(1);predictionTries=0;predictionCursor=0;predictionChecked=false;
     }
 
     synchronized boolean permits(InetSocketAddress source) { return permits(source, System.nanoTime()); }
@@ -101,10 +120,13 @@ final class DirectPath {
         pending.remove(Wire.base64(nonce));
         if (!check.target.equals(source)) { learn(source, now); return; }
         Candidate path = candidates.get(source);
+        // A predicted endpoint becomes a route only after its own encrypted, fresh response.
+        if(path==null && check.predicted) { learn(source,now);path=candidates.get(source);if(path!=null)path.checks++; }
         if (path == null) return;
         long sample = now - check.at;
         path.rtt = path.confirmed ? (path.rtt * 3 + sample) / 4 : sample;
-        path.confirmed = true; path.pongAt = now; replies++;
+        path.confirmed = true; path.pongAt = now; replies++;path.replies++;
+        if(check.predicted)predictedReplies++;
         evaluated = false;
         if (!announced.contains(source) && !hosts.containsKey(source)) learned = source;
         selected(now); trim();
@@ -155,41 +177,68 @@ final class DirectPath {
     }
 
     synchronized Probe probe(long now, BooleanSupplier budget) {
+        return probe(now,budget,ignored -> true);
+    }
+    synchronized Probe probe(long now, BooleanSupplier budget, Predicate<InetSocketAddress> reachable) {
         hosts.entrySet().removeIf(e -> now - e.getValue() >= TimeUnit.SECONDS.toNanos(30));
         var iterator = pending.values().iterator();
-        while (iterator.hasNext()) if (now - iterator.next().at > CHECK_TIMEOUT) { iterator.remove(); expiredChecks++; }
+        while (iterator.hasNext()) {
+            Pending check=iterator.next();
+            if(now-check.at>CHECK_TIMEOUT) {
+                iterator.remove();expiredChecks++;
+                Candidate candidate=candidates.get(check.target);if(candidate!=null)candidate.expired++;
+            }
+        }
         candidates.keySet().removeIf(e -> !permits(e, now));
         evaluated = false;
         InetSocketAddress active = selected(now); trim();
+        if(wasActive && active==null)restart(now);
+        wasActive=active!=null;
         InetSocketAddress target = null;
         boolean exploration = false;
         if (active != null) {
             InetSocketAddress reserve = backup(active, now);
-            if (candidates.get(active).due(now, HEARTBEAT)) target = active;
-            else if (reserve != null && candidates.get(reserve).due(now, BACKUP_HEARTBEAT)) target = reserve;
+            if (reachable.test(active) && candidates.get(active).due(now, HEARTBEAT)) target = active;
+            else if (reserve != null && reachable.test(reserve) && candidates.get(reserve).due(now, BACKUP_HEARTBEAT)) target = reserve;
             else if (!explored || now - exploredAt >= EXPLORATION) {
-                target = oldest(active, reserve, now, EXPLORATION);
+                target = oldest(active, reserve, now, EXPLORATION,reachable);
                 exploration = target != null;
             }
         } else {
             long interval = now - startedAt < CHECK_TIMEOUT ? TimeUnit.MILLISECONDS.toNanos(400) : EXPLORATION;
-            target = oldest(null, null, now, interval);
+            target = oldest(null, null, now, interval,reachable);
+        }
+        boolean predicted=false;
+        if(target==null && active==null && !predictions.isEmpty() && now>=predictionAt
+                && (!predictionChecked || now-predictionCheckAt>=TimeUnit.MILLISECONDS.toNanos(100))) {
+            for(int n=0;n<predictions.size();n++) {
+                var candidate=predictions.get((predictionCursor+n)%predictions.size());
+                if(reachable.test(candidate)){target=candidate;predicted=true;break;}
+            }
         }
         if (target == null || !budget.getAsBoolean()) return null;
-        Candidate path = candidates.get(target); path.checked = true; path.checkedAt = now;
+        if(predicted) {
+            predictionCursor=(predictions.indexOf(target)+1)%predictions.size();
+            predictionChecked=true;predictionCheckAt=now;predictedChecks++;
+            if(++predictionTries>=32) { predictionTries=0;predictionAt=now+TimeUnit.SECONDS.toNanos(30); }
+        } else {
+            Candidate path = candidates.get(target); path.checked = true; path.checkedAt = now;path.checks++;
+        }
         if (exploration) { explored = true; exploredAt = now; }
         byte[] nonce = Wire.random(16);
         if (pending.size() >= 32) pending.remove(pending.keySet().iterator().next());
-        pending.put(Wire.base64(nonce), new Pending(target, now)); checks++;
-        return new Probe(target, nonce);
+        pending.put(Wire.base64(nonce), new Pending(target, now,predicted)); checks++;
+        return new Probe(target, nonce,predicted);
     }
 
-    private InetSocketAddress oldest(InetSocketAddress except, InetSocketAddress backup, long now, long interval) {
+    private InetSocketAddress oldest(InetSocketAddress except, InetSocketAddress backup, long now, long interval,
+                                     Predicate<InetSocketAddress> reachable) {
         Candidate reflexive = candidates.get(learned);
-        if (reflexive != null && !reflexive.checked && !learned.equals(except) && !learned.equals(backup)) return learned;
+        if (reflexive != null && !reflexive.checked && !learned.equals(except) && !learned.equals(backup) && reachable.test(learned)) return learned;
         InetSocketAddress result = null;
         for (var entry : candidates.entrySet()) {
-            if (entry.getKey().equals(except) || entry.getKey().equals(backup) || !entry.getValue().due(now, interval)) continue;
+            if (entry.getKey().equals(except) || entry.getKey().equals(backup) || !entry.getValue().due(now, interval)
+                    || !reachable.test(entry.getKey())) continue;
             Candidate previous = candidates.get(result), candidate = entry.getValue();
             if (result == null || previous.checked && (!candidate.checked || candidate.checkedAt < previous.checkedAt)) result = entry.getKey();
         }
@@ -200,8 +249,17 @@ final class DirectPath {
         InetSocketAddress active = selected(now);
         int confirmed = (int)candidates.values().stream().filter(c -> c.fresh(now)).count();
         return new Diagnostics(candidates.size(), confirmed, checks, replies, expiredChecks,
-                active == null ? -1 : (int)TimeUnit.NANOSECONDS.toMillis(candidates.get(active).rtt));
+                active == null ? -1 : (int)TimeUnit.NANOSECONDS.toMillis(candidates.get(active).rtt),predictedChecks,predictedReplies);
     }
     synchronized int count() { return candidates.size(); }
     synchronized long checks() { return checks; }
+    synchronized List<CandidateDiagnostics> candidateDiagnostics(long now) {
+        return candidates.entrySet().stream().map(entry -> {
+            Candidate value=entry.getValue();
+            return new CandidateDiagnostics(entry.getKey(),value.checks,value.replies,value.expired,value.fresh(now),
+                    value.confirmed?(int)TimeUnit.NANOSECONDS.toMillis(value.rtt):-1,
+                    value.checked?TimeUnit.NANOSECONDS.toMillis(Math.max(0,now-value.checkedAt)):-1,
+                    value.confirmed?TimeUnit.NANOSECONDS.toMillis(Math.max(0,now-value.pongAt)):-1);
+        }).toList();
+    }
 }

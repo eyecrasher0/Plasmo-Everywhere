@@ -11,10 +11,12 @@ import javax.crypto.spec.*;
 
 /** Pair-specific X25519 + HKDF-SHA256 + AES-GCM. Signaling authenticates the public keys. */
 public final class PeerCrypto {
+    public record OpenDiagnostics(long wrongSession,long authentication,long replay) {}
     private final UUID self, peer;
     private final byte[] sendKey, receiveKey;
     private final AtomicLong counter = new AtomicLong();
     private final ReplayWindow replay = new ReplayWindow();
+    private long wrongSession,authenticationFailures,replayed;
     public static KeyPair keyPair() {
         try { return KeyPairGenerator.getInstance("X25519").generateKeyPair(); }
         catch (GeneralSecurityException e) { throw new IllegalStateException(e); }
@@ -37,12 +39,14 @@ public final class PeerCrypto {
         catch (GeneralSecurityException e) { throw new IllegalStateException(e); }
     }
     public synchronized byte[] open(Wire.Frame frame) {
-        if (!frame.from().equals(peer) || !frame.to().equals(self)) return null;
+        if (!frame.from().equals(peer) || !frame.to().equals(self)) {wrongSession++;return null;}
         try {
             byte[] plain = crypt(Cipher.DECRYPT_MODE, receiveKey, frame, frame.body());
-            return replay.accept(frame.sequence()) ? plain : null;
-        } catch (GeneralSecurityException e) { return null; }
+            if(replay.accept(frame.sequence()))return plain;
+            replayed++;return null;
+        } catch (GeneralSecurityException e) { authenticationFailures++;return null; }
     }
+    public synchronized OpenDiagnostics openDiagnostics(){return new OpenDiagnostics(wrongSession,authenticationFailures,replayed);}
     private static byte[] crypt(int mode, byte[] key, Wire.Frame h, byte[] input) throws GeneralSecurityException {
         // The key is directional and session-specific; counters never reset under this key.
         byte[] iv = ByteBuffer.allocate(12).putInt(0x50455631).putLong(h.sequence()).array();

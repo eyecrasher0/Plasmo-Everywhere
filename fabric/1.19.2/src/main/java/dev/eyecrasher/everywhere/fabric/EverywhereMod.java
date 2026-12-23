@@ -230,7 +230,7 @@ public final class EverywhereMod implements ClientModInitializer {
             // session service's network call is used from the authentication worker.
             var sessionService=mc.getMinecraftSessionService();
             var accountProfile=user.getGameProfile(); UUID account=accountProfile.getId(); String accessToken=user.getAccessToken();
-            VoiceClient.Authenticator authenticator=challenge -> CompletableFuture.supplyAsync(() -> {
+            VoiceClient.Authenticator gameAuthenticator=challenge -> CompletableFuture.supplyAsync(() -> {
                 if(epoch!=generation)return false;
                 long authStarted=System.nanoTime();
                 if(!verify) {
@@ -251,6 +251,7 @@ public final class EverywhereMod implements ClientModInitializer {
                     return false;
                 }
             });
+            VoiceClient.Authenticator authenticator=MojangIdentity.withCredentials(gameAuthenticator,id,accessToken);
             resolving=true; state=directories.isEmpty()?State.CONNECTING:State.FINDING;
             ConnectionPreparation<PreparedTransport> pending=new ConnectionPreparation<>(connectionWorker,() -> {
                 // HttpClient/JCA initialization, directory access and key generation must never

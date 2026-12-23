@@ -4,6 +4,9 @@ import java.io.IOException;
 import java.net.*;
 import java.net.http.*;
 import java.nio.channels.UnresolvedAddressException;
+import java.nio.channels.UnsupportedAddressTypeException;
+import java.nio.channels.AlreadyBoundException;
+import java.nio.channels.ClosedChannelException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertPathValidatorException;
 import java.util.*;
@@ -12,7 +15,7 @@ import java.util.function.Consumer;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
-/** Bounded connection history. Only fixed labels, timings and numeric codes may leave this class. */
+/** Bounded connection history with structured, address-anonymous network observations. */
 public final class ConnectionTrace {
     public enum Stage {
         UNKNOWN, SESSION, IDENTITY, ACCOUNT, RETRY, LIFECYCLE, AUDIO, REPORT, AUTH_ENVIRONMENT,
@@ -20,10 +23,13 @@ public final class ConnectionTrace {
         DIRECTORY_1, DIRECTORY_2, DIRECTORY_3, DIRECTORY_4,
         DIRECTORY_1_HTTP, DIRECTORY_2_HTTP, DIRECTORY_3_HTTP, DIRECTORY_4_HTTP,
         DIRECTORY_1_TLS, DIRECTORY_2_TLS, DIRECTORY_3_TLS, DIRECTORY_4_TLS,
-        CONTROL_TLS, CONTROL_CONNECT, CONTROL_OPEN, CHALLENGE, AUTHENTICATION, JOIN_SENT,
+        CONTROL_TLS, CONTROL_CONNECT, CONTROL_OPEN, CHALLENGE, AUTHENTICATION, IDENTITY_PROOF, PEER_IDENTITY, JOIN_SENT,
         WELCOME, CONTROL_CLOSE, CONTROL_ERROR, UDP_START, UDP_BOUND, TRANSPORTS,
         TCP_LISTENER, TCP_SHARED_PORT, LAN_DISCOVERY, ROUTER_MAPPING, TCP_DISCOVERY, DISCOVERY,
-        NETWORK_ERROR, UDP_READ, UDP_SEND, NETWORK_TICK, SESSION_CLOSED, READY
+        NETWORK_ERROR, UDP_READ, UDP_SEND, NETWORK_TICK, SESSION_CLOSED, READY,
+        NETWORK_RUNTIME, NETWORK_INTERFACE, NETWORK_SNAPSHOT, PEER_PATH, PATH_CHANGE,
+        PEER_CANDIDATE, STUN_CHECK, STUN_MAPPING, UDP_CHECK, UDP_REPLY, UDP_REJECT,
+        TCP_BIND, TCP_CONNECT, TCP_ACCEPT, TCP_HANDSHAKE, TCP_READ, TCP_WRITE, TCP_CLOSE
     }
     public enum Result {
         UNKNOWN, START, SUCCESS, FAILED, SKIPPED, UNVERIFIED, VERIFIED, FALLBACK, CANCELLED,
@@ -34,13 +40,16 @@ public final class ConnectionTrace {
         SESSION_REPLACED, HEARTBEAT_TIMEOUT, REFRESH, OTHER
     }
     public record Event(long elapsedMillis, int attempt, String stage, String result,
-                        long durationMillis, String error, int code) {}
-    public static final int CAPACITY = 256;
+                        long durationMillis, String error, int code,Map<String,Object> details,NetworkDetail.Failure failure) {}
+    public static final int CAPACITY = 1024;
     private final long started = System.nanoTime();
     private final ArrayDeque<Event> events = new ArrayDeque<>(CAPACITY);
     private final Consumer<Event> sink;
     private int attempts;
     private long dropped;
+    private final Map<UUID,Integer> peerReferences=new LinkedHashMap<>();
+    private final Map<InetAddress,Integer> addressReferences=new LinkedHashMap<>();
+    private int nextPeer,nextAddress;
 
     public ConnectionTrace() { this(event -> {}); }
     public ConnectionTrace(Consumer<Event> sink) { this.sink = Objects.requireNonNull(sink); }
@@ -58,12 +67,35 @@ public final class ConnectionTrace {
         recordForAttempt(attempt, label(Stage.class, stage), label(Result.class, result), durationMillis, error, code);
     }
     public void recordForAttempt(int attempt, Stage stage, Result result, long durationMillis, Throwable error, int code) {
+        recordForAttempt(attempt,stage,result,durationMillis,error,code,null);
+    }
+    public NetworkDetail detail(){return new NetworkDetail(this);}
+    synchronized int peerReference(UUID id) {
+        if(id==null)return 0;
+        if(!peerReferences.containsKey(id)) {
+            if(peerReferences.size()>=1024)peerReferences.remove(peerReferences.keySet().iterator().next());
+            peerReferences.put(id,++nextPeer);
+        }
+        return peerReferences.get(id);
+    }
+    synchronized int addressReference(InetAddress address) {
+        if(address==null)return 0;
+        if(!addressReferences.containsKey(address)) {
+            if(addressReferences.size()>=128)addressReferences.remove(addressReferences.keySet().iterator().next());
+            addressReferences.put(address,++nextAddress);
+        }
+        return addressReferences.get(address);
+    }
+    public void network(int attempt,Stage stage,Result result,long millis,Throwable error,NetworkDetail details) {
+        recordForAttempt(attempt,stage,result,millis,error,-1,details);
+    }
+    private void recordForAttempt(int attempt, Stage stage, Result result, long durationMillis, Throwable error, int code,NetworkDetail details) {
         Event event;
         synchronized (this) {
             event = new Event(Math.max(0, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)), Math.max(0, Math.min(attempts, attempt)),
                     (stage == null ? Stage.UNKNOWN : stage).name(), (result == null ? Result.UNKNOWN : result).name(),
                     Math.max(-1, Math.min(TimeUnit.DAYS.toMillis(7), durationMillis)), category(error),
-                    code >= -1 && code <= 65535 ? code : -1);
+                    code >= -1 && code <= 65535 ? code : -1,details==null?null:details.snapshot(),NetworkDetail.failure(error));
             if (events.size() == CAPACITY) { events.removeFirst(); if (dropped < Long.MAX_VALUE) dropped++; }
             events.addLast(event);
         }
@@ -92,6 +124,10 @@ public final class ConnectionTrace {
                 default -> "";
             };
             if (!authentication.isEmpty()) return authentication;
+            if(error instanceof UnsupportedAddressTypeException)return "ADDRESS_FAMILY";
+            if(error instanceof AlreadyBoundException)return "BIND";
+            if(error instanceof ClosedChannelException)return "SOCKET_CLOSED";
+            if(error instanceof PortUnreachableException)return "PORT_UNREACHABLE";
             if (error instanceof CertificateException || error instanceof CertPathValidatorException
                     || error instanceof SSLPeerUnverifiedException) return "TLS_CERTIFICATE";
             if (error instanceof UnknownHostException || error instanceof UnresolvedAddressException) return "DNS";
