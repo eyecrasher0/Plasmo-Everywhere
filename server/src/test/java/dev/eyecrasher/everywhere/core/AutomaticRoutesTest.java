@@ -141,7 +141,7 @@ public final class AutomaticRoutesTest {
     }
     private static boolean localDiscoveryAvailable(HostNetworks.Link link) throws Exception {
         try(var channel=DatagramChannel.open(StandardProtocolFamily.INET)) {
-            channel.setOption(StandardSocketOptions.SO_REUSEADDR,true); channel.bind(new InetSocketAddress(0));
+            channel.setOption(StandardSocketOptions.SO_REUSEADDR,true); channel.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[4]),0));
             channel.setOption(StandardSocketOptions.SO_BROADCAST,true);
             channel.setOption(StandardSocketOptions.IP_MULTICAST_IF,link.network());
             channel.setOption(StandardSocketOptions.IP_MULTICAST_LOOP,true); channel.setOption(StandardSocketOptions.IP_MULTICAST_TTL,1);

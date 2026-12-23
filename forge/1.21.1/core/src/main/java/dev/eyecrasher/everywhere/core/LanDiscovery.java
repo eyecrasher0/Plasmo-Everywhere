@@ -25,7 +25,8 @@ final class LanDiscovery implements AutoCloseable {
         this.receive=receive; this.self=self;
         channel=DatagramChannel.open(StandardProtocolFamily.INET); socket=channel.socket(); socket.setReuseAddress(true);
         try {
-            socket.bind(new InetSocketAddress(PORT)); socket.setSoTimeout(500);
+            // Minecraft may start Java with preferIPv6Addresses=system: the default wildcard is then IPv6 and an IPv4 socket refuses it.
+            socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[4]),PORT)); socket.setSoTimeout(500);
             socket.setBroadcast(true);
             channel.setOption(StandardSocketOptions.IP_MULTICAST_TTL,1);
             channel.setOption(StandardSocketOptions.IP_MULTICAST_LOOP,true);

@@ -147,6 +147,15 @@ tasks.register('verifyPublicTlsFallback', JavaExec) {
     mainClass = 'dev.eyecrasher.everywhere.core.TlsFallbackTest'
     providers.gradleProperty('discoveryNodes').getOrElse('wss://158.178.153.219/voice,wss://158.179.207.22/voice').split(',').each { args it }
 }
+// The same Java option as in the NeoForge launcher profile.
+tasks.register('verifyLanIpv6Preference', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.eyecrasher.everywhere.core.AutomaticRoutesTest'
+    jvmArgs '-Djava.net.preferIPv6Addresses=system'
+    args 'lan'
+}
+check.dependsOn verifyLanIpv6Preference
 tasks.register('verifyAutomaticRoutes', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
