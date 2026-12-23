@@ -29,16 +29,17 @@ public final class UiSmoke {
                 var field=Class.forName("dev.eyecrasher.everywhere.fabric.EverywhereMod").getDeclaredField("instance"); field.setAccessible(true);
                 Object owner=field.get(null);
                 if(owner==null)throw new AssertionError("Addon not initialized");
+                var update=owner.getClass().getDeclaredMethod("announceUpdate",String.class); update.setAccessible(true); update.invoke(owner,"99.0.0");
                 var keyField=Class.forName("dev.eyecrasher.everywhere.fabric.EverywhereMod").getDeclaredField("settingsKey"); keyField.setAccessible(true);
                 if(!((net.minecraft.client.KeyMapping)keyField.get(owner)).isUnbound())throw new AssertionError("Optional key must default to unbound");
                 net.minecraft.client.KeyMapping.setAll();
                 mc.setScreen(settings(mc.screen,owner)); opened=ticks;
                 var widgets=mc.screen.children();
-                if(widgets.size()!=4)throw new AssertionError("Expected four settings widgets");
+                if(widgets.size()!=5)throw new AssertionError("Expected four settings widgets and the update button");
                 var report=owner.getClass().getDeclaredMethod("saveReport"); report.setAccessible(true);
                 String notice=((net.minecraft.network.chat.Component)report.invoke(owner)).getString();
                 if(notice.contains("plasmo_everywhere.report"))throw new AssertionError("Translations missing");
-                LoggerFactory.getLogger("EverywhereUiSmoke").info("EVERYWHERE_UI_SMOKE READY widgets=4 report=saved");
+                LoggerFactory.getLogger("EverywhereUiSmoke").info("EVERYWHERE_UI_SMOKE READY widgets=5 report=saved");
             }
             if(ticks-opened==20)net.minecraft.client.Screenshot.grab(mc.gameDirectory,mc.getMainRenderTarget(),result -> {});
             if(ticks-opened>600) { done=true; LoggerFactory.getLogger("EverywhereUiSmoke").info("EVERYWHERE_UI_SMOKE PASS"); mc.stop(); }

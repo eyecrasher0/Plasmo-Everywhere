@@ -28,15 +28,16 @@ public final class UiSmoke implements ClientModInitializer {
                 var field=EverywhereMod.class.getDeclaredField("instance"); field.setAccessible(true);
                 EverywhereMod owner=(EverywhereMod)field.get(null);
                 if(owner==null)throw new AssertionError("Addon not initialized");
+                var update=EverywhereMod.class.getDeclaredMethod("announceUpdate",String.class); update.setAccessible(true); update.invoke(owner,"99.0.0");
                 var keyField=EverywhereMod.class.getDeclaredField("settingsKey"); keyField.setAccessible(true);
                 if(!((net.minecraft.client.KeyMapping)keyField.get(owner)).isUnbound())throw new AssertionError("Optional key must default to unbound");
                 net.minecraft.client.KeyMapping.setAll();
                 mc.setScreen(new EverywhereScreen(mc.screen,owner)); opened=ticks;
                 var widgets=Screens.getButtons(mc.screen);
-                if(widgets.size()!=4)throw new AssertionError("Expected four settings widgets");
+                if(widgets.size()!=5)throw new AssertionError("Expected four settings widgets and the update button");
                 String notice=owner.saveReport().getString();
                 if(notice.contains("plasmo_everywhere.report"))throw new AssertionError("Translations missing");
-                LogManager.getLogger("EverywhereUiSmoke").info("EVERYWHERE_UI_SMOKE READY widgets=4 report=saved");
+                LogManager.getLogger("EverywhereUiSmoke").info("EVERYWHERE_UI_SMOKE READY widgets=5 report=saved");
             }
             if(ticks-opened==20)net.minecraft.client.Screenshot.grab(mc.gameDirectory,mc.getWindow().getWidth(),mc.getWindow().getHeight(),mc.getMainRenderTarget(),result -> {});
             if(ticks-opened>600) { done=true; LogManager.getLogger("EverywhereUiSmoke").info("EVERYWHERE_UI_SMOKE PASS"); mc.stop(); }
