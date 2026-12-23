@@ -13,6 +13,8 @@ final class VerificationPolicy {
     synchronized void reset() { unverified=false; }
     synchronized boolean shouldVerify() { return !unverified; }
     synchronized boolean rejected(String reason) {
+        // A registered player is never admitted unverified: the next attempt must check the account again.
+        if (reason!=null && reason.endsWith(": Player identity could not be verified")) unverified=false;
         if (unverified || !"Voice service disconnected (1008): Account verification failed".equals(reason)) return false;
         unverified=true;
         return true;

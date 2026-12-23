@@ -130,6 +130,7 @@ public final class ClientStateTest {
         require(policy.rejected("Voice service disconnected (1008): Account verification failed"),"Exact rejection did not switch mode");
         require(!policy.shouldVerify(),"Ely-style successful login would loop into verification again");
         require(!policy.rejected("Voice service disconnected (1008): Account verification failed"),"Fallback must happen only once");
+        require(!policy.rejected("Voice service disconnected (1008): Player identity could not be verified")&&policy.shouldVerify(),"Registered player must be checked again");
         policy.reset(); require(policy.shouldVerify(),"Another Minecraft connection must be able to verify again");
     }
     private static void retainedDiagnostics() {

@@ -1,0 +1,100 @@
+import groovy.json.JsonOutput
+import java.security.MessageDigest
+
+plugins { id 'net.neoforged.moddev' version '2.0.151' }
+
+allprojects {
+    group = 'dev.eyecrasher.everywhere'
+    version = '1.0.0-beta.4'
+    repositories { mavenCentral() }
+}
+
+// Public, deterministic build inputs only. No paths, timestamps or environment
+// from the build machine enter the distributable provenance record.
+def releaseInputs = files(
+        'build.gradle', 'settings.gradle', 'gradle.properties', 'gradlew', 'gradlew.bat',
+        'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties',
+        'core/build.gradle',
+        'LICENSE', 'licenses/NOTICE.md', 'artwork/icon.png',
+        fileTree('licenses') { include '*.txt' },
+        fileTree('core/src/main'), fileTree('src/main'))
+def buildInfo = layout.buildDirectory.file('generated/release/build.json')
+tasks.register('writeBuildInfo') {
+    inputs.files(releaseInputs).withPropertyName('releaseInputs').withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.property('releaseVersion', provider { project.version.toString() })
+    outputs.file(buildInfo)
+    doLast {
+        def hashes = new TreeMap<String, String>()
+        releaseInputs.files.each { input ->
+            if (java.nio.file.Files.isSymbolicLink(input.toPath()))
+                throw new GradleException('Release input must be a regular file: ' + relativePath(input))
+            hashes.put(relativePath(input).replace('\\', '/'), MessageDigest.getInstance('SHA-256').digest(input.bytes).encodeHex().toString())
+        }
+        def target = buildInfo.get().asFile
+        target.parentFile.mkdirs()
+        target.text = JsonOutput.toJson([schema: 1, version: project.version.toString(), files: hashes]) + '\n'
+    }
+}
+allprojects {
+    apply plugin: 'java-library'
+    java {
+        toolchain.languageVersion = JavaLanguageVersion.of(25)
+        withSourcesJar()
+    }
+    tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+    tasks.withType(Jar).configureEach {
+        dependsOn rootProject.tasks.named('writeBuildInfo')
+        from(buildInfo) { into 'META-INF/plasmo-everywhere' }
+        preserveFileTimestamps = false
+        reproducibleFileOrder = true
+    }
+}
+
+base { archivesName = 'plasmo-everywhere-neoforge' }
+tasks.withType(Jar).configureEach { archiveVersion = project.version.toString() + '+26.4' }
+repositories { maven { url = 'https://api.modrinth.com/maven' } }
+neoForge {
+    version='26.4.0.34-beta'
+    mods { plasmo_everywhere { sourceSet sourceSets.main } }
+    runs { client { client(); gameDirectory=layout.projectDirectory.dir('run/client') } }
+}
+dependencies {
+    implementation 'maven.modrinth:plasmo-voice:gAcnXXPN'
+    implementation project(':core')
+}
+jar { from(project(':core').sourceSets.main.output); duplicatesStrategy=DuplicatesStrategy.EXCLUDE }
+tasks.withType(JavaCompile).configureEach { options.release = 25 }
+jar {
+    from(rootProject.file('LICENSE'))
+    from(rootProject.file('licenses/NOTICE.md'))
+}
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('META-INF/neoforge.mods.toml') { expand(version: project.version) }
+}
+tasks.register('verifyClientState', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.eyecrasher.everywhere.fabric.ClientStateTest'
+}
+// Executable main-based checks are wired into check below, as in core.
+tasks.named('test') { enabled = false }
+check.dependsOn verifyClientState
+// A version folder is a complete project, including its shared modules and checks.
+tasks.named('build') { dependsOn ':core:build' }
+
+// Optional development-only mod; no smoke code enters the release archive.
+if(project.hasProperty('smokeTest')) {
+    sourceSets {
+        smoke {
+            compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
+            runtimeClasspath += sourceSets.main.runtimeClasspath
+        }
+    }
+    neoForge.mods { plasmo_everywhere_smoke { sourceSet sourceSets.smoke } }
+    neoForge.runs.client {
+        loadedMods = [neoForge.mods.plasmo_everywhere, neoForge.mods.plasmo_everywhere_smoke]
+        systemProperty 'everywhere.uiSmoke', 'true'
+        programArguments.addAll('--username', 'EverywhereUiTest', '--width', '960', '--height', '540')
+    }
+}

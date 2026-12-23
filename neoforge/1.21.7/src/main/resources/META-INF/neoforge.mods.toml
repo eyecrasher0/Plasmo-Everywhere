@@ -1,7 +1,7 @@
 modLoader="javafml"
 loaderVersion="[4,)"
 license="GPL-3.0-only"
-issueTrackerURL="https://github.com/EyeCrasher07/Plasmo-Everywhere/issues"
+issueTrackerURL="https://github.com/eyecrasher0/Plasmo-Everywhere/issues"
 [[mods]]
 modId="plasmo_everywhere"
 version="${version}"

@@ -11,7 +11,7 @@ import java.util.*;
 /** An explicit allowlist: never serialize a VoiceClient, peer record, URI, or configuration. */
 final class DiagnosticReport {
     private static final Set<String> STATES=Set.of("WAITING","CHECKING","FINDING","CONNECTING","CONNECTED","MOVING","RETRYING","NATIVE","DISABLED","DISCONNECTED");
-    private static final Set<String> REASONS=Set.of("connection","directory","setup","audio","identity","capacity","verification");
+    private static final Set<String> REASONS=Set.of("connection","directory","setup","audio","identity","capacity","verification","update");
     private static final Set<String> ROUTES=Set.of("LAN","direct-UDP","direct-TCP","VPS-UDP","VPS-WSS");
     private static final Set<String> TCP=Set.of("disabled","not-negotiated","listener-unavailable","ready","connecting","no-candidates","waiting",
             "timeout","no-route","handshake-failed","connect-failed","socket-unavailable");

@@ -39,7 +39,9 @@ final class EverywhereScreen extends Screen {
         drawCenteredString(graphics,font,owner.accountComponent(),width/2,top+48,0xffb7bbc9);
         super.render(graphics,mouseX,mouseY,delta);
         int noticeY=top+162;
-        for(var line:font.split(notice,Math.max(40,width-24))) {
+        var details=notice.getString().isEmpty()?owner.detailLines((height-noticeY-4)/font.lineHeight):java.util.List.of(notice);
+        for (var detail:details)for (var line:font.split(detail,Math.max(40,width-24))) {
+            if(noticeY+font.lineHeight>height)break;
             drawCenteredString(graphics,font,line,width/2,noticeY,0xffd5d5df); noticeY+=font.lineHeight;
         }
         if(report!=null && report.isMouseOver(mouseX,mouseY))renderTooltip(graphics,EverywhereMod.tr("report.privacy"),mouseX,mouseY);

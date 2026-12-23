@@ -38,7 +38,9 @@ final class EverywhereScreen extends Screen {
         graphics.centeredText(font,owner.accountComponent(),width/2,top+48,0xffb7bbc9);
         super.extractRenderState(graphics,mouseX,mouseY,delta);
         int noticeY=top+162;
-        for (var line:font.split(notice,Math.max(40,width-24))) {
+        var details=notice.getString().isEmpty()?owner.detailLines((height-noticeY-4)/font.lineHeight):java.util.List.of(notice);
+        for (var detail:details)for (var line:font.split(detail,Math.max(40,width-24))) {
+            if(noticeY+font.lineHeight>height)break;
             graphics.centeredText(font,line,width/2,noticeY,0xffd5d5df); noticeY+=font.lineHeight;
         }
     }

@@ -38,6 +38,12 @@ public final class WorldPresence {
                     && self.equals(other.self) && nearby.equals(other.nearby);
         }
     }
+    /**
+     * Minecraft 26.4 stopped sending the obfuscated biome seed. Such a client says so explicitly and is matched
+     * by the remaining evidence: both players must see each other's UUID, entity id and position at the same game time.
+     */
+    public static final String UNSEEDED="0".repeat(64);
+    private static boolean sameWorld(String a,String b) { return a.equals(b) || a.equals(UNSEEDED) || b.equals(UNSEEDED); }
     public static String fingerprint(long biomeSeed,String dimension) {
         try {
             byte[] value=("everywhere/world-presence/v1/"+biomeSeed+"/"+dimension).getBytes(StandardCharsets.UTF_8);
@@ -45,7 +51,7 @@ public final class WorldPresence {
         } catch(NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
     }
     public static boolean matches(Snapshot a,Snapshot b) {
-        if(a==null || b==null || a.player.equals(b.player) || !a.dimension.equals(b.dimension) || !a.world.equals(b.world)
+        if(a==null || b==null || a.player.equals(b.player) || !a.dimension.equals(b.dimension) || !sameWorld(a.world,b.world)
                 || Math.abs(a.ticks-b.ticks)>MAX_TICK_DIFFERENCE)return false;
         Point seenB=a.nearby.get(b.player),seenA=b.nearby.get(a.player);
         return seenB!=null && seenA!=null && seenB.agrees(b.self) && seenA.agrees(a.self);

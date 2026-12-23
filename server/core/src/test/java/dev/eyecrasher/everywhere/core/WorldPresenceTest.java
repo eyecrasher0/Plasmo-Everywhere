@@ -26,6 +26,11 @@ final class WorldPresenceTest {
         require(!WorldPresence.matches(sa,new WorldPresence.Snapshot(b,dim,world,120,new WorldPresence.Point(2,90,80,0),Map.of(a,pa))),"Different positions");
         require(WorldPresence.matches(sa,new WorldPresence.Snapshot(b,dim,world,120,new WorldPresence.Point(2,6,80,0),Map.of(a,pa))),"Movement and packet delay tolerance");
         require(!WorldPresence.matches(sa,sa),"Repeated player UUID cannot match itself");
+        var unseeded=new WorldPresence.Snapshot(b,dim,WorldPresence.UNSEEDED,120,pb,Map.of(a,pa));
+        require(WorldPresence.matches(sa,unseeded) && WorldPresence.matches(unseeded,sa),"A 26.4 client on the same server must be found");
+        require(!WorldPresence.matches(sa,new WorldPresence.Snapshot(b,dim,WorldPresence.UNSEEDED,120,pb,Map.of()))
+                && !WorldPresence.matches(sa,new WorldPresence.Snapshot(b,dim,WorldPresence.UNSEEDED,120,new WorldPresence.Point(9,3,80,0),Map.of(a,pa)))
+                && !WorldPresence.matches(sa,new WorldPresence.Snapshot(b,dim,WorldPresence.UNSEEDED,900,pb,Map.of(a,pa))),"Missing seed must not relax the other evidence");
         rejects(() -> new WorldPresence.Point(1,Double.NaN,0,0));
         rejects(() -> new WorldPresence.Point(1,Double.POSITIVE_INFINITY,0,0));
         rejects(() -> new WorldPresence.Snapshot(a,dim,world,Long.MAX_VALUE,pa,Map.of()));

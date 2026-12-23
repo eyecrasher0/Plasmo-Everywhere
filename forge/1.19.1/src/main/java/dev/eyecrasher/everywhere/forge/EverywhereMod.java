@@ -63,6 +63,7 @@ public final class EverywhereMod {
     private volatile long generation, audioEpoch;
     private State state = State.WAITING;
     private String retryCause = "connection";
+    private String availableUpdate;
     private KeyMapping settingsKey;
     private volatile Map<UUID,Double> distances = Map.of();
     private Collection<VoiceClient.PeerInfo> peers = List.of();
@@ -273,6 +274,8 @@ public final class EverywhereMod {
                     } catch(Exception error) { throw new DirectoryFailure(error); }
                 }
                 if(epoch!=generation || Thread.currentThread().isInterrupted())throw new CancellationException();
+                String announced=route.latest();
+                if(announced!=null)mc.execute(() -> announceUpdate(announced));
                 route=NodeSelection.select(route,trace);
                 if(epoch!=generation || Thread.currentThread().isInterrupted())throw new CancellationException();
                 return prepareTransport(mc,epoch,traceAttempt,serverId,id,route,direct,udp,previous,authenticator);
@@ -377,7 +380,8 @@ public final class EverywhereMod {
         if (reason == null) return "connection";
         if (reason.contains("already has a session") || reason.contains("reclaimed this player")) return "identity";
         if (reason.contains("capacity") || reason.contains("reserved") || reason.contains("Connection limit")) return "capacity";
-        if (reason.contains("verification")) return "verification";
+        if (reason.contains("client update required")) return "update";
+        if (reason.contains("verification") || reason.contains("identity could not be verified")) return "verification";
         return "connection";
     }
     private void retry(long epoch,String reason) {
@@ -439,7 +443,7 @@ public final class EverywhereMod {
         VoiceClient client=transport;
         if (nativeVoice || !config.enabled) return Component.empty();
         if (client==null || !client.isReady()) return tr("account.pending");
-        return tr(client.diagnostics().verified()?"account.verified":"account.unverified");
+        return tr("account."+client.accountStatus());
     }
     private Component summary() { return Component.empty().append(statusComponent()).append(" · ").append(routeComponent()); }
     private void diagnostics(boolean show) {
@@ -491,6 +495,29 @@ public final class EverywhereMod {
     }
     private void openSettings(Screen parent) { Minecraft.getInstance().setScreen(new EverywhereScreen(parent,this)); }
     private static void diagnosticLine(String text,boolean show) { LOG.info("{}",text); if(show)message(Component.literal(text)); }
+    /** Shown once per game launch. The directory supplies a version number only; the address is ours. */
+    private void announceUpdate(String latest) {
+        if(!ReleaseVersion.newer(latest,BuildVersion.VERSION))return;
+        boolean first=availableUpdate==null; availableUpdate=latest;
+        if(first)message(updateComponent());
+    }
+    private Component updateComponent() { return tr("update.available",availableUpdate,BuildVersion.VERSION,"github.com/eyecrasher0/Plasmo-Everywhere"); }
+    /** Menu text under the buttons: an available update, then how each nearby player is reached. */
+    List<Component> detailLines(int limit) {
+        List<Component> lines=new ArrayList<>();
+        if(availableUpdate!=null)lines.add(updateComponent());
+        else if(state==State.RETRYING && retryCause.equals("update"))lines.add(tr("update.required","github.com/eyecrasher0/Plasmo-Everywhere"));
+        VoiceClient client=transport;
+        if(client==null || !client.isReady())return lines;
+        var paths=client.paths();
+        for(int n=0;n<paths.size();n++) {
+            if(lines.size()>=limit-1 && paths.size()-n>1) { lines.add(tr("path.more",paths.size()-n)); break; }
+            var path=paths.get(n);
+            if(path.reason().isEmpty())lines.add(tr("path.direct",path.name(),tr("path."+path.route().toLowerCase(Locale.ROOT)),Math.max(0,path.rttMillis())));
+            else lines.add(tr("path.relay",path.name(),tr("path.reason."+path.reason())));
+        }
+        return lines;
+    }
     static Component tr(String key,Object... args) { return Component.translatable("plasmo_everywhere."+key,args); }
     private static void message(Component text) {
         var mc=Minecraft.getInstance(); if(mc.player!=null)mc.gui.getChat().addMessage(Component.literal("[Everywhere] ").append(text));
