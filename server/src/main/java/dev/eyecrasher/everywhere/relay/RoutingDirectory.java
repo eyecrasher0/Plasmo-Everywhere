@@ -43,6 +43,7 @@ final class RoutingDirectory implements DirectoryRoutes {
     private final Map<String,Report> reports=new HashMap<>();
     private final RateLimit allocations=new RateLimit(2,10);
     private Map<String,Node> nodes=Map.of();
+    private String latest;
     private FileTime modified;
     private long lastPersisted;
 
@@ -154,6 +155,7 @@ final class RoutingDirectory implements DirectoryRoutes {
         return candidates(response(node,nodes.values(),next.reservedUntil),node,now);
     }
     private JsonObject candidates(JsonObject response,Node assigned,long now) {
+        if(latest!=null)response.addProperty("latest",latest);
         Report home=reports.get(assigned.id);
         // Legacy clients retain room affinity. New clients may choose only peers of the same ready mesh.
         if(!monitored || home==null || home.network.isEmpty())return response;
@@ -234,7 +236,10 @@ final class RoutingDirectory implements DirectoryRoutes {
                         || next.put(id,new Node(id,uri,weight,udpPort,enabled))!=null)
                     throw new IOException("Invalid node weight/id/port");
             }
-            nodes=Map.copyOf(next); reports.keySet().retainAll(nodes.keySet()); modified=current;
+            JsonObject settings=Wire.parse(Files.readString(config));
+            String announced=settings.has("latest")?Wire.string(settings,"latest",64):null;
+            if(announced!=null && !ReleaseVersion.valid(announced))throw new IOException("Invalid latest version");
+            latest=announced; nodes=Map.copyOf(next); reports.keySet().retainAll(nodes.keySet()); modified=current;
         } catch(Exception e) {
             if(nodes.isEmpty())throw e;
             modified=current; System.err.println("Invalid node configuration; retaining previous node list");

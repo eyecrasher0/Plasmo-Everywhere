@@ -61,7 +61,7 @@ public final class NodeSelection {
         LinkedHashMap<URI,NetworkDirectory.Probe> discovery=new LinkedHashMap<>();
         discovery.put(best.node.control(),new NetworkDirectory.Probe(best.node.control(),best.node.udpPort()));
         for(var node:route.nodes())if(discovery.size()<4)discovery.putIfAbsent(node.control(),new NetworkDirectory.Probe(node.control(),node.udpPort()));
-        return new NetworkDirectory.Route(best.node.control(),List.copyOf(discovery.values()),route.nodes());
+        return new NetworkDirectory.Route(best.node.control(),List.copyOf(discovery.values()),route.nodes(),route.latest());
     }
     public static void failed(URI node) {
         synchronized(cache) {

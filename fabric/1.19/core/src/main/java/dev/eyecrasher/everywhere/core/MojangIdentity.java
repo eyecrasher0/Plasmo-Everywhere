@@ -33,7 +33,6 @@ public final class MojangIdentity {
         return new VoiceClient.Authenticator() {
             private volatile JsonObject joinedProfile;
             private volatile String joinedServerId;
-            public boolean requiresProof(){return true;}
             public CompletableFuture<Boolean> authenticate(String serverId) {
                 return game.authenticate(serverId).thenCompose(online -> Boolean.TRUE.equals(online)?
                         profileForJoin(identity.account(),identity.accountName(),serverId):CompletableFuture.completedFuture(null))
@@ -104,6 +103,10 @@ public final class MojangIdentity {
             return CompletableFuture.completedFuture(null);
         URI uri=URI.create("https://sessionserver.mojang.com/session/minecraft/hasJoined?username="+name+"&serverId="+serverId);
         return json(get(uri)).thenApply(profile -> matches(profile,account,name)?profile:null);
+    }
+    /** Node-side licence check for a player whose certificate is unavailable. Failure is never success. */
+    public static CompletableFuture<Boolean> joined(String serverId,String name,UUID account) {
+        return profileForJoin(account,name,serverId).thenApply(Objects::nonNull).exceptionally(unavailable -> false);
     }
     private static CompletableFuture<JsonObject> signedProfile(UUID account) {
         return json(get(URI.create("https://sessionserver.mojang.com/session/minecraft/profile/"+compact(account)+"?unsigned=false")));

@@ -6,10 +6,19 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 
-/** Peer decisions are made locally, independently of a node's verified flag. */
+/**
+ * Peer decisions are made locally. A node's verified flag never produces "verified": without a
+ * certificate it only yields the weaker, separately displayed "attested" state.
+ */
 @FunctionalInterface
 public interface IdentityPolicy {
-    record Decision(boolean allowed,boolean verified) {}
+    /**
+     * verified: a Mojang certificate was checked on this machine.
+     * attested: no certificate was available; the node checked the login with Mojang and we rely on the node.
+     */
+    record Decision(boolean allowed,boolean verified,boolean attested) {
+        public Decision(boolean allowed,boolean verified) { this(allowed,verified,false); }
+    }
     CompletableFuture<Decision> check(IdentityProof.Binding binding,JsonObject proof,boolean claimedVerified);
 
     static IdentityPolicy official() {
@@ -25,11 +34,12 @@ public interface IdentityPolicy {
     }
     static IdentityPolicy checked(BiPredicate<JsonObject,IdentityProof.Binding> verify,
                                   Function<UUID,CompletableFuture<Boolean>> unregistered) {
-        return (binding,proof,ignoredClaim) -> {
+        return (binding,proof,claimedVerified) -> {
             if(proof!=null) {
                 boolean verified=verify.test(proof,binding);
                 return CompletableFuture.completedFuture(new Decision(verified,verified));
             }
+            if(claimedVerified)return CompletableFuture.completedFuture(new Decision(true,false,true));
             if(MojangIdentity.canonicalOffline(binding.player(),binding.name()))
                 return CompletableFuture.completedFuture(new Decision(true,false));
             // Custom offline auth providers may assign nonstandard UUIDs. They may

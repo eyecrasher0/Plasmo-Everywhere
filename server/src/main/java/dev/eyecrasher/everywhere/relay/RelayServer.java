@@ -34,7 +34,7 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
     interface AccountVerifier {
         CompletableFuture<Boolean> verify(String challenge, String name, UUID account);
     }
-    private final AccountVerifier verifier;
+    private final AccountVerifier verifier,attestation;
     private final IdentityPolicy identityPolicy;
     private final Map<WebSocket,Session> sockets = new HashMap<>();
     private final Map<UUID,Session> sessions = new HashMap<>();
@@ -105,6 +105,8 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         long lastUdp, pendingAt, lastControl = created, joinedAt;
         WorldPresence.Snapshot presence;
         long presenceAt;
+        int directPeers,relayedPeers;
+        String ending;
         Session(WebSocket ws) { this.ws = ws; }
     }
 
@@ -138,6 +140,8 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         // account ownership. Avoid a redundant hasJoined request on every node.
         // Additional constraints are injected only by package-local test fixtures.
         this.verifier=verifier==null?(challenge,name,account) -> CompletableFuture.completedFuture(true):verifier;
+        // Without a certificate there is nothing else to rely on: ask Mojang about this exact login.
+        attestation=verifier==null?MojangIdentity::joined:verifier;
         this.identityPolicy=Objects.requireNonNull(identityPolicy);
         this.trustedProxy = trustedProxy;
         if (tls != null) setWebSocketFactory(new DefaultSSLWebSocketServerFactory(tls));
@@ -272,9 +276,17 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
                 if (!next.equals(s.candidates) || !tcp.equals(s.tcpCandidates)) {
                     s.candidates=Set.copyOf(next); s.tcpCandidates=Set.copyOf(tcp); refreshPeerData(s);
                 }
-            } else if (!type.equals("heartbeat")) throw new IllegalArgumentException("Message type");
+            } else if (type.equals("heartbeat")) {
+                if(usage!=null && j.has("directPeers"))countPaths(s,j.get("directPeers").getAsInt(),j.get("relayedPeers").getAsInt());
+            } else throw new IllegalArgumentException("Message type");
             s.lastControl = System.nanoTime();
         } catch (Exception e) { requestClose(ws,1008,"Invalid control message"); }
+    }
+    /** Cumulative per-session totals; one client can add at most 1024 of each. */
+    private void countPaths(Session s,int direct,int relayed) {
+        direct=Math.max(s.directPeers,Math.min(1024,direct));relayed=Math.max(s.relayedPeers,Math.min(1024,relayed));
+        usage.paths(direct-s.directPeers,relayed-s.relayedPeers);
+        s.directPeers=direct;s.relayedPeers=relayed;
     }
     private void join(Session s, JsonObject j) throws Exception {
         if (s.joining || s.joined) throw new IllegalArgumentException("Already joining");
@@ -318,8 +330,11 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
                 || !(s.player.equals(accountId) || s.player.equals(Wire.offlineUuid(s.name))))
             throw new IllegalArgumentException("Account mismatch");
         String serverId=AuthenticationContext.serverId(s.challenge,nonce,s.id,accountId,s.player,s.name,s.room,s.publicKey);
-        CompletableFuture<Boolean> proof=identityPolicy.check(binding,s.identityProof,true).thenApply(decision -> decision.allowed() && decision.verified());
-        proof.thenCompose(valid -> valid?verifier.verify(serverId,accountName,accountId):CompletableFuture.completedFuture(false))
+        CompletableFuture<Boolean> confirmed;
+        if(s.identityProof==null)confirmed=attestation.verify(serverId,accountName,accountId);
+        else confirmed=identityPolicy.check(binding,s.identityProof,true).thenApply(decision -> decision.allowed() && decision.verified())
+                .thenCompose(valid -> valid?verifier.verify(serverId,accountName,accountId):CompletableFuture.completedFuture(false));
+        confirmed
                 .orTimeout(6,TimeUnit.SECONDS)
                 .whenComplete((verified,error) -> {
                     synchronized(this) {
@@ -358,7 +373,7 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
             requestClose(s.ws,1008,"Remaining slots reserved for verified accounts"); return;
         }
         if(previous!=null) {
-            detach(previous);
+            previous.ending="replaced";detach(previous);
             requestClose(previous.ws,1008,resumes ? "Session replaced by reconnect" : "Verified account reclaimed this player");
         }
         s.verified = verified; s.joined = true; s.lastControl = System.nanoTime(); sessions.put(s.id, s);
@@ -647,7 +662,7 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
             throw new IllegalArgumentException("Federation presence identity");
         long age=presence==null?0:value.get("presenceAgeMillis").getAsLong();
         if(age<0 || age>WorldPresence.MAX_AGE_MILLIS)throw new IllegalArgumentException("Federation presence age");
-        boolean verified=value.get("verified").getAsBoolean() && identity.verified();
+        boolean verified=value.get("verified").getAsBoolean() && (identity.verified() || identity.attested());
         RemotePeer next=new RemotePeer(node,id,player,name,room,dimension,key,verified,value.get("transports").getAsBoolean(),
                 Set.copyOf(nearby),value.has("endpoint")?Endpoints.read(value.getAsJsonObject("endpoint"),federation.loopbackOnly()):null,
                 remoteEndpoints(value,"candidates"),remoteEndpoints(value,"tcp"),presence,
@@ -718,7 +733,7 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
         // Admission counts detached pending closes too, so even churn cannot grow
         // this queue beyond the maximum admitted sockets plus pending handshakes.
         if(pendingCloses.size()>=maxSessions+MAX_PENDING)throw new IllegalStateException("Close queue capacity invariant");
-        Session session=sockets.get(socket); if(session!=null)session.closeRequested=true;
+        Session session=sockets.get(socket); if(session!=null){ session.closeRequested=true;if(session.ending==null)session.ending=UsageStatistics.ending(reason); }
         CloseRequest request=new CloseRequest(socket,code,reason); pendingCloses.put(socket,request);
         if(!closeQueue.offer(request))throw new IllegalStateException("Close queue capacity invariant");
     }
@@ -754,10 +769,10 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
             if (!s.ws.isOpen()) { detach(s); continue; }
             if (!s.joined && now - s.created > TimeUnit.SECONDS.toNanos(15)) { detach(s); requestClose(s.ws,1008,"Join timeout"); continue; }
             if(s.joined && s.identityProof!=null && System.currentTimeMillis()>=IdentityProof.expiresAt(s.identityProof)) {
-                detach(s);requestClose(s.ws,1008,"Voice identity expired");continue;
+                s.ending="renewed";detach(s);requestClose(s.ws,1008,"Voice identity expired");continue;
             }
             if (s.joined && now - s.lastControl > TimeUnit.SECONDS.toNanos(30)) {
-                detach(s); requestClose(s.ws,1008,"Voice heartbeat timed out"); continue;
+                s.ending="silent";detach(s); requestClose(s.ws,1008,"Voice heartbeat timed out"); continue;
             }
             if (s.endpoint != null && now - s.lastUdp > TimeUnit.SECONDS.toNanos(12)) {
                 s.endpoint = null; collectPeerDataUpdates(s,changed);publish(s);
@@ -768,14 +783,18 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
     @Override public synchronized void onClose(WebSocket ws, int code, String reason, boolean remote) {
         if(federation!=null && federation.incoming(ws)) { federation.disconnected(ws);return; }
         Session s = sockets.get(ws);
-        if(s!=null)detach(s);
+        if(s!=null) {
+            // Clients send 1000 when leaving. Anything else means the connection broke or the game was killed.
+            if(s.ending==null)s.ending=code==1000 || code==1001?("renewed".equals(reason)?"renewed":"left"):remote || code==1006?"dropped":"lost";
+            detach(s);
+        }
     }
     private void detach(Session s) {
         sockets.remove(s.ws,s); s.joined=false; s.links=Set.of();
         if (sessions.remove(s.id,s)) {
             Set<Session> presenceAffected=new LinkedHashSet<>();presenceObservers(s.presence,presenceAffected);presenceIndex.remove(s.id);
             if(federation!=null) { JsonObject leave=Wire.message("leave");leave.addProperty("session",s.id.toString());federation.broadcast(leave); }
-            if(usage!=null)usage.left(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-s.joinedAt),sessions.size());
+            if(usage!=null)usage.left(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-s.joinedAt),sessions.size(),s.ending==null?"lost":s.ending);
             if(s.verified)verifiedSessions--;
             Set<Session> affected=new LinkedHashSet<>();
             NearbyIndex<Session> index=nearbyIndexes.get(s.room);
@@ -800,7 +819,7 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
             try { closer.join(2000); } catch(InterruptedException error) { Thread.currentThread().interrupt(); }
             finally { closer.interrupt(); }
             synchronized(this) {
-                for(Session session:List.copyOf(sessions.values()))detach(session);
+                for(Session session:List.copyOf(sessions.values())) { session.ending="restart";detach(session); }
                 closeQueue.clear(); pendingCloses.clear();
             }
             if(usage!=null)usage.close();

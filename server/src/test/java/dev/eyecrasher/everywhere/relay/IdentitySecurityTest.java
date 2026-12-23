@@ -23,7 +23,8 @@ public final class IdentitySecurityTest {
     }
     public static void main(String[] args) throws Exception {
         productionOfflinePair();claimedRegisteredUuid();accountProofBinding();federatedAccounts(false);federatedAccounts(true);
-        maliciousNode("valid");maliciousNode("key");maliciousNode("stripped");
+        maliciousNode("valid");maliciousNode("key");maliciousNode("stripped");maliciousNode("attested");
+        certificateOutage(false);certificateOutage(true);
         System.out.println("Identity security: production offline audio, registered UUID claim rejection, mixed accounts, licensed offline mapping, independent relay-key and downgrade rejection passed");
     }
     private static void accountProofBinding() throws Exception {
@@ -122,6 +123,42 @@ public final class IdentitySecurityTest {
             }
         }
     }
+    /** Mojang's certificate service is down: the node checks the login itself and nobody is refused. */
+    private static void certificateOutage(boolean mesh) throws Exception {
+        IdentityFixtures fixtures=new IdentityFixtures();UUID owner=fixtures.account("CertlessOwner"),stranger=fixtures.account("OtherPremium");
+        UUID friend=Wire.offlineUuid("OfflineFriend");String key=HexFormat.of().formatHex(Wire.random(32));Sink so=new Sink(),sf=new Sink();
+        RelayServer first=new RelayServer("127.0.0.1",0,"127.0.0.1",0,null,false,8,0,fixtures::joined,fixtures.policy);
+        RelayServer second=mesh?new RelayServer("127.0.0.1",0,"127.0.0.1",0,null,false,8,0,fixtures::joined,fixtures.policy):null;
+        try {
+            URI ua=start(first),ub=mesh?start(second):ua;
+            if(mesh) {
+                first.enableFederation(new Federation.Config("outage-test","node-a",key,Map.of("node-b",URI.create(ub.toString().replace("/voice","/federation")))));
+                second.enableFederation(new Federation.Config("outage-test","node-b",key,Map.of("node-a",URI.create(ua.toString().replace("/voice","/federation")))));
+            }
+            VoiceClient.Authenticator source=fixtures.authenticator(owner);
+            VoiceClient.Authenticator noCertificate=new VoiceClient.Authenticator() {
+                public CompletableFuture<Boolean> authenticate(String hash){return source.authenticate(hash);}
+                public CompletableFuture<JsonObject> proof(IdentityProof.Binding binding,String hash){return CompletableFuture.failedFuture(new java.io.IOException("certificate service"));}
+            };
+            // Claims a login that Mojang never saw: the node must refuse it.
+            try(VoiceClient liar=fixtures.client(ua,identity(stranger,"OtherPremium",stranger),false,false,hash -> CompletableFuture.completedFuture(true),new Sink())) {
+                rejects(liar,"A login unknown to Mojang was attested");
+            }
+            try(VoiceClient licensed=fixtures.client(ua,identity(owner,"CertlessOwner",owner),false,false,noCertificate,so);
+                VoiceClient offline=fixtures.client(ub,identity(friend,"OfflineFriend",friend),false,false,OFFLINE,sf)) {
+                licensed.connect().get(5,TimeUnit.SECONDS);offline.connect().get(5,TimeUnit.SECONDS);
+                require(licensed.accountStatus().equals("node") && !licensed.diagnostics().verified(),"Attested account was presented as a certificate");
+                require(first.health().get("verifiedConnections").getAsInt()==1,"Attested account lost its slot priority");
+                licensed.nearby(Set.of(friend));offline.nearby(Set.of(owner));
+                await(() -> licensed.paths().size()==1 && offline.paths().size()==1,"Attested discovery");
+                require(offline.paths().get(0).account().equals("node") && !offline.peers().iterator().next().verified(),"Peer hides that only the node checked the account");
+                require(licensed.paths().get(0).account().equals("none"),"Offline player gained account status");
+                licensed.sendAudio(Set.of(friend),0,16,new byte[]{4,2},false);offline.sendAudio(Set.of(owner),0,16,new byte[]{2,4},false);
+                require(Arrays.equals(sf.audio.poll(3,TimeUnit.SECONDS),new byte[]{4,2}) && Arrays.equals(so.audio.poll(3,TimeUnit.SECONDS),new byte[]{2,4}),"Voice during certificate outage");
+            }
+        }finally{first.close();if(second!=null)second.close();}
+        System.out.println("Certificate outage passed: mesh="+mesh+", login checked by node, honest status, bidirectionalAudio=true");
+    }
     private static void maliciousNode(String mode) throws Exception {
         IdentityFixtures fixtures=new IdentityFixtures();UUID owner=fixtures.account("PeerOwner"),self=fixtures.account("Listener");
         UUID session=UUID.randomUUID(),peerSession=UUID.randomUUID();KeyPair real=PeerCrypto.keyPair(),replacement=PeerCrypto.keyPair();
@@ -143,8 +180,8 @@ public final class IdentitySecurityTest {
                 } else if(type.equals("nearby") && sends.getAndIncrement()==0) {
                     JsonObject identity=Wire.message("identity");identity.addProperty("session",peerSession.toString());identity.addProperty("player",owner.toString());
                     identity.addProperty("name","PeerOwner");identity.addProperty("room",ROOM);identity.addProperty("key",mode.equals("valid")?realKey:fakeKey);
-                    identity.addProperty("verified",mode.equals("stripped")?false:true);
-                    if(!mode.equals("stripped"))identity.add("proof",proof);send(ws,identity);
+                    identity.addProperty("verified",!mode.equals("stripped"));
+                    if(!mode.equals("stripped") && !mode.equals("attested"))identity.add("proof",proof);send(ws,identity);
                     JsonObject peer=identity.deepCopy();peer.remove("proof");peer.remove("room");peer.remove("type");
                     JsonArray peers=new JsonArray();peers.add(peer);JsonObject list=Wire.message("peers");list.add("peers",peers);send(ws,list);
                 }
@@ -166,6 +203,10 @@ public final class IdentitySecurityTest {
             if(mode.equals("valid")) {
                 await(() -> client.peers().size()==1,"Positive peer-proof control");
                 require(client.peers().iterator().next().verified(),"Valid issuer not accepted");
+            }else if(mode.equals("attested")) {
+                // The deliberate fallback: such a peer may be heard, but is never shown as certificate-verified.
+                await(() -> client.peers().size()==1 && client.paths().size()==1,"Node-attested peer");
+                require(!client.peers().iterator().next().verified() && client.paths().get(0).account().equals("node"),"Node claim displayed as an independent certificate");
             }else {
                 require(client.peers().isEmpty(),"Malicious node accepted: "+mode);
                 client.sendAudio(Set.of(owner),3,16,new byte[]{9,9},false);

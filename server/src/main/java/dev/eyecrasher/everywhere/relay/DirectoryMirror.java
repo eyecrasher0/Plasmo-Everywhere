@@ -167,6 +167,9 @@ final class DirectoryMirror implements DirectoryRoutes {
                 }
                 clean.addProperty("federation",1);clean.add("nodes",validated);
             }
+            if(route.has("latest")) {
+                String latest=Wire.string(route,"latest",64);if(ReleaseVersion.valid(latest))clean.addProperty("latest",latest);
+            }
             if(!fresh(clean))throw new IOException("Directory reservation expired");
             return clean;
         } catch(IOException invalid) { throw invalid; }

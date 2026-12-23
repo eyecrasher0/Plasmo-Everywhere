@@ -27,12 +27,15 @@ public final class NetworkDirectory {
             new Probe(control,udpPort);
         }
     }
-    public record Route(URI control, List<Probe> probes,List<Node> nodes) {
+    /** latest is only a version number for the update notice, never a download address. */
+    public record Route(URI control, List<Probe> probes,List<Node> nodes,String latest) {
+        public Route(URI control,List<Probe> probes,List<Node> nodes) { this(control,probes,nodes,null); }
         public Route(URI control,List<Probe> probes) { this(control,probes,List.of()); }
         public Route {
             requireSecure(control, "/voice");probes=List.copyOf(probes);nodes=List.copyOf(nodes);
             if(probes.size()>4 || nodes.size()>16 || nodes.stream().map(Node::id).distinct().count()!=nodes.size()
                     || nodes.stream().map(Node::control).distinct().count()!=nodes.size())throw new IllegalArgumentException("Node list");
+            if(!ReleaseVersion.valid(latest))latest=null;
         }
     }
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build();
@@ -207,7 +210,9 @@ public final class NetworkDirectory {
                             URI.create(Wire.string(node,"control",512)),node.get("udpPort").getAsInt()));
                 }
             }
-            return new Route(control, probes,nodes);
+            String latest=null;
+            if(j.has("latest") && j.get("latest").isJsonPrimitive())latest=j.get("latest").getAsString();
+            return new Route(control, probes,nodes,latest);
     }
     public static void requireSecure(URI uri,String path) {
         String secure=path.equals("/voice")?"wss":"https", local=path.equals("/voice")?"ws":"http";

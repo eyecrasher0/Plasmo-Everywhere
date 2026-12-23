@@ -46,7 +46,8 @@ public final class UsageStatisticsTest {
             time.now=time.now.plusSeconds(20);
             JsonObject midnight=stats.snapshot();
             require(n(midnight.getAsJsonObject("today"),"sessionsStarted")==0 && n(midnight.getAsJsonObject("today"),"peakOnline")==2,"Midnight active peak");
-            stats.left(20_000,1); stats.joined(false,true,2); stats.left(10_000,1); stats.left(30_000,0);
+            stats.paths(3,1);stats.paths(-5,2);
+            stats.left(20_000,1,"silent"); stats.joined(false,true,2); stats.left(10_000,1); stats.left(30_000,0,"<player text>");
             stats.persist();
             JsonObject json=stats.snapshot();
             require(n(json,"sessionsStarted")==3 && n(json,"resumedSessions")==1 && n(json,"completedSessions")==3,"Lifecycle counters");
@@ -56,6 +57,8 @@ public final class UsageStatisticsTest {
         }
         try(UsageStatistics restored=new UsageStatistics(file,time,false)) {
             require(n(restored.snapshot(),"sessionsStarted")==3 && n(restored.snapshot(),"connectedMillis")==60_000,"Restart retained totals");
+            require(n(restored.snapshot(),"directPeers")==3 && n(restored.snapshot(),"relayedPeers")==3,"Path totals after restart");
+            require(restored.snapshot().getAsJsonObject("sessionEndings").toString().equals("{\"other\":2,\"silent\":1}"),"Session endings vocabulary");
             for(int day=0;day<50;day++) {
                 time.now=time.now.plusSeconds(86400); restored.joined(false,false,1); restored.left(1000,0);
             }
@@ -117,6 +120,8 @@ public final class UsageStatisticsTest {
                 }
             }
             await(()->relay.health().get("connections").getAsInt()==0,"Session cleanup");
+            JsonObject endings=usage(relay).getAsJsonObject("sessionEndings");
+            require(n(endings,"replaced")==1 && n(endings,"left")==2,"Session endings: "+endings);
             require(n(usage(relay),"completedSessions")==3 && n(usage(relay),"connectedMillis")>0,"Completed durations counted once");
         }
         JsonObject saved=JsonParser.parseString(Files.readString(file)).getAsJsonObject();

@@ -36,6 +36,17 @@ public final class DirectoryTest {
                 require(route.probes().size()==2 && route.probes().stream().allMatch(p -> p.udpPort()==24454),"Trusted multi-node STUN discovery");
                 verifyTcpEndpoint(http.port());
             }
+            Files.writeString(config,"{\"latest\":\"9.0.0\",\"nodes\":["+a+","+b+"]}");
+            Files.setLastModifiedTime(config,FileTime.fromMillis(System.currentTimeMillis()+1500));
+            try(RelayServer relay=TestRelays.create("127.0.0.1",0,0,null);
+                HealthServer primary=new HealthServer(relay,0,restored);
+                DirectoryMirror mirror=new DirectoryMirror(URI.create("http://127.0.0.1:"+primary.port()+"/route"),dir.resolve("mirror.json"));
+                HealthServer secondary=new HealthServer(relay,0,mirror)) {
+                for(int port:new int[]{primary.port(),secondary.port()}) {
+                    var announced=NetworkDirectory.lookup(URI.create("http://127.0.0.1:"+port+"/route"),room).get(5,TimeUnit.SECONDS);
+                    require("9.0.0".equals(announced.latest()) && ReleaseVersion.newer(announced.latest(),"1.0.0-beta.4"),"Update announcement");
+                }
+            }
             Files.writeString(config,"{\"nodes\":["+b+"]}");
             Files.setLastModifiedTime(config,FileTime.fromMillis(System.currentTimeMillis()+2000));
             try { directory.route(room); throw new AssertionError("Removing a configured node silently moved an existing room"); }
