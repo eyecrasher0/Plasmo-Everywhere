@@ -12,6 +12,7 @@ final class EverywhereScreen extends Screen {
     private final EverywhereMod owner;
     private Component notice=new TextComponent("");
     private int top;
+    private Button updateButton;
     EverywhereScreen(Screen parent,EverywhereMod owner) {
         super(new TextComponent("Plasmo Everywhere")); this.parent=parent; this.owner=owner;
     }
@@ -25,11 +26,15 @@ final class EverywhereScreen extends Screen {
         addRenderableWidget(new Button(x,y+48,210,20,EverywhereMod.tr("action.report"),button -> notice=owner.saveReport(),
                 (button,graphics,mouseX,mouseY) -> renderTooltip(graphics,font.split(EverywhereMod.tr("report.privacy"),Math.max(40,width-24)),mouseX,mouseY)));
         addRenderableWidget(new Button(x,y+72,210,20,new TranslatableComponent("gui.done"),button -> onClose()));
+        updateButton=addRenderableWidget(new Button(x,y+96,210,20,EverywhereMod.tr("update.button"),button -> owner.openUpdatePage()));
+        showUpdateButton();
     }
+    private void showUpdateButton() { updateButton.visible=owner.updateNeeded(); }
     private static Component toggle(String name,boolean value) {
         return EverywhereMod.tr("setting.toggle",EverywhereMod.tr(name),new TranslatableComponent(value?"options.on":"options.off"));
     }
     @Override public void render(PoseStack graphics,int mouseX,int mouseY,float delta) {
+        showUpdateButton();
         renderBackground(graphics);
         super.render(graphics,mouseX,mouseY,delta);
         drawCenteredString(graphics,font,title,width/2,top,0xfff3f3fa);
@@ -38,7 +43,7 @@ final class EverywhereScreen extends Screen {
         drawCenteredString(graphics,font,clipped.length()<status.length()?clipped+"…":clipped,width/2,top+20,0xffd5d5df);
         drawCenteredString(graphics,font,owner.routeComponent(),width/2,top+34,0xffb1efc6);
         drawCenteredString(graphics,font,owner.accountComponent(),width/2,top+48,0xffb7bbc9);
-        int noticeY=top+162;
+        int noticeY=top+(owner.updateNeeded()?186:162);
         var details=notice.getString().isEmpty()?owner.detailLines((height-noticeY-4)/font.lineHeight):java.util.List.of(notice);
         for (var detail:details)for (var line:font.split(detail,Math.max(40,width-24))) {
             if(noticeY+font.lineHeight>height)break;

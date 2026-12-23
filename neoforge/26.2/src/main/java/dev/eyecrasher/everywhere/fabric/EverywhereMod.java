@@ -28,6 +28,7 @@ import static net.minecraft.commands.Commands.literal;
 @net.neoforged.fml.common.Mod(value="plasmo_everywhere", dist=net.neoforged.api.distmarker.Dist.CLIENT)
 public final class EverywhereMod {
     public static final Logger LOG = LoggerFactory.getLogger("PlasmoEverywhere");
+    private static final String UPDATE_PAGE="https://www.curseforge.com/minecraft/mc-mods/plasmo-everywhere";
     private static EverywhereMod instance;
     enum State { WAITING, CHECKING, FINDING, CONNECTING, CONNECTED, MOVING, RETRYING, NATIVE, DISABLED, DISCONNECTED }
     private EverywhereConfig config;
@@ -486,14 +487,17 @@ public final class EverywhereMod {
     private void announceUpdate(String latest) {
         if(!ReleaseVersion.newer(latest,BuildVersion.VERSION))return;
         boolean first=availableUpdate==null; availableUpdate=latest;
-        if(first)message(updateComponent());
+        if(first)message(updateComponent().copy().append(" ").append(tr("update.download").copy()
+                .withStyle(net.minecraft.ChatFormatting.AQUA,net.minecraft.ChatFormatting.UNDERLINE).withStyle(style -> style.withClickEvent(new net.minecraft.network.chat.ClickEvent.OpenUrl(java.net.URI.create(UPDATE_PAGE))))));
     }
-    private Component updateComponent() { return tr("update.available",availableUpdate,BuildVersion.VERSION,"github.com/eyecrasher0/Plasmo-Everywhere"); }
+    private Component updateComponent() { return tr("update.available",availableUpdate,BuildVersion.VERSION); }
+    boolean updateNeeded() { return availableUpdate!=null || state==State.RETRYING && retryCause.equals("update"); }
+    void openUpdatePage() { net.minecraft.util.Util.getPlatform().openUri(java.net.URI.create(UPDATE_PAGE)); }
     /** Menu text under the buttons: an available update, then how each nearby player is reached. */
     List<Component> detailLines(int limit) {
         List<Component> lines=new ArrayList<>();
         if(availableUpdate!=null)lines.add(updateComponent());
-        else if(state==State.RETRYING && retryCause.equals("update"))lines.add(tr("update.required","github.com/eyecrasher0/Plasmo-Everywhere"));
+        else if(state==State.RETRYING && retryCause.equals("update"))lines.add(tr("update.required"));
         VoiceClient client=transport;
         if(client==null || !client.isReady())return lines;
         var paths=client.paths();

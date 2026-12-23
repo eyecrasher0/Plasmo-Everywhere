@@ -12,6 +12,7 @@ final class EverywhereScreen extends Screen {
     private final EverywhereMod owner;
     private ITextComponent notice=new StringTextComponent("");
     private int top;
+    private Button updateButton;
     private Button report;
     EverywhereScreen(Screen parent,EverywhereMod owner) {
         super(new StringTextComponent("Plasmo Everywhere")); this.parent=parent; this.owner=owner;
@@ -25,11 +26,15 @@ final class EverywhereScreen extends Screen {
         addButton(new Button(x,y+24,210,20,EverywhereMod.tr("action.reconnect"),button -> owner.reconnect()));
         report=addButton(new Button(x,y+48,210,20,EverywhereMod.tr("action.report"),button -> notice=owner.saveReport()));
         addButton(new Button(x,y+72,210,20,new TranslationTextComponent("gui.done"),button -> onClose()));
+        updateButton=addButton(new Button(x,y+96,210,20,EverywhereMod.tr("update.button"),button -> owner.openUpdatePage()));
+        showUpdateButton();
     }
+    private void showUpdateButton() { updateButton.visible=owner.updateNeeded(); }
     private static ITextComponent toggle(String name,boolean value) {
         return EverywhereMod.tr("setting.toggle",EverywhereMod.tr(name),new TranslationTextComponent(value?"options.on":"options.off"));
     }
     @Override public void render(MatrixStack graphics,int mouseX,int mouseY,float delta) {
+        showUpdateButton();
         renderBackground(graphics);
         drawCenteredString(graphics,font,title,width/2,top,0xfff3f3fa);
         String status=owner.statusComponent().getString();
@@ -38,7 +43,7 @@ final class EverywhereScreen extends Screen {
         drawCenteredString(graphics,font,owner.routeComponent(),width/2,top+34,0xffb1efc6);
         drawCenteredString(graphics,font,owner.accountComponent(),width/2,top+48,0xffb7bbc9);
         super.render(graphics,mouseX,mouseY,delta);
-        int noticeY=top+162;
+        int noticeY=top+(owner.updateNeeded()?186:162);
         var details=notice.getString().isEmpty()?owner.detailLines((height-noticeY-4)/font.lineHeight):java.util.List.of(notice);
         for (var detail:details)for (var line:font.split(detail,Math.max(40,width-24))) {
             if(noticeY+font.lineHeight>height)break;

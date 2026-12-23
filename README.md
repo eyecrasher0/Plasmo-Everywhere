@@ -2,7 +2,7 @@
 
 A client-side addon for Plasmo Voice that lets nearby players talk on Minecraft servers without a voice chat plugin. Nothing needs to be installed on the Minecraft server.
 
-[Download](https://github.com/eyecrasher0/Plasmo-Everywhere/releases)
+Download from [CurseForge](https://www.curseforge.com/minecraft/mc-mods/plasmo-everywhere) or [GitHub](https://github.com/eyecrasher0/Plasmo-Everywhere/releases).
 
 ## Requirements
 
@@ -12,20 +12,24 @@ Use the Java runtime required by your Minecraft version. Builds for Minecraft re
 
 ## Installation and use
 
-Put the Plasmo Everywhere JAR and its dependencies in your `mods` folder. Everyone you want to talk to needs the addon and Plasmo Voice installed.
+Put the Plasmo Everywhere JAR and its dependencies in your `mods` folder. Everyone you want to talk to needs the addon and Plasmo Voice installed. Use the same, newest version on every client: versions before 1.0.0-beta.4 are not supported.
 
-Join the same Minecraft server. Voice connects automatically, including nearby player discovery across different server addresses when both players use compatible builds. Use the normal Plasmo Voice controls for your microphone, push-to-talk and volume. Open **Esc → Everywhere** to check the connection or reconnect.
+Join the same Minecraft server. Voice connects automatically, including nearby player discovery across different server addresses when both players use compatible builds. Use the normal Plasmo Voice controls for your microphone, push-to-talk and volume. Open **Esc → Everywhere** to check the connection, see how each nearby player is reached and why, or reconnect. When a newer version is released, the game shows a notice and the menu gets a download button.
+
+The number of players on the Minecraft server does not matter. Each player can talk with up to 24 of the nearest players at the same time.
 
 The addon automatically selects a low-latency relay. Players connected through different project relays can still talk together. It tries to connect players directly and uses a relay when a direct connection is unavailable. Servers with their own Plasmo Voice setup take priority automatically.
 
-Direct connections reveal your IP to peers. Relays process temporary player and world data for discovery. Licensed voice keys are independently verified; offline-mode identities cannot be fully authenticated on first contact.
+Direct connections reveal your IP to peers. Relays process temporary player and world data for discovery. Licensed voice keys are independently verified. If Mojang’s player certificates are unavailable, the relay checks the account login instead, and the menu says so. Offline-mode accounts work too, but cannot be fully authenticated on first contact.
+
+Relay statistics are anonymous totals: the number of sessions, their length and how they ended, and how many player connections were direct or relayed. They contain no names, addresses or server details.
 
 ## Build
 
 Each `<loader>/<minecraft-version>/` folder is a standalone Gradle project. Use its Gradle wrapper and a compatible JDK. For example, with Java 25:
 
 ```sh
-cd fabric/26.3
+cd fabric/26.4
 ./gradlew build
 ```
 
