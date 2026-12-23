@@ -29,6 +29,7 @@ final class TraversalRecoveryTest {
         }
     }
     static void verify() throws Exception {
+        sequentialRouters();
         predictionScope();asymmetricNat();predictionConsentAndBudget();reachability();
         System.out.println("Traversal recovery: encrypted endpoint-dependent NAT model, predicted-port consent/bounds, shared routing cooldown and automatic retry passed");
     }
@@ -119,4 +120,34 @@ final class TraversalRecoveryTest {
     }
     private static InetSocketAddress endpoint(String ip,int port) throws Exception { return new InetSocketAddress(InetAddress.getByName(ip),port); }
     private static long millis(long n){return TimeUnit.MILLISECONDS.toNanos(n);}
+    /** Both routers drop unknown senders and give every new destination their next port, some of them taken by other devices. */
+    private static void sequentialRouters() throws Exception {
+        for(int seed=0;seed<400;seed++) {
+            java.util.Random random=new java.util.Random(seed);
+            java.net.InetAddress[] ip={java.net.InetAddress.getByName("8.8.1.1"),java.net.InetAddress.getByName("8.8.2.1")};
+            int[] next={40000+random.nextInt(500),50000+random.nextInt(500)},contacts={0,0};
+            var maps=List.of(new HashMap<java.net.InetSocketAddress,Integer>(),new HashMap<java.net.InetSocketAddress,Integer>());
+            DirectPath[] paths={new DirectPath(),new DirectPath()};long start=1_000_000_000L;
+            for(int side=0;side<2;side++) {
+                var seen=new ArrayList<java.net.InetSocketAddress>();for(int n=0;n<3;n++)seen.add(new java.net.InetSocketAddress(ip[side],next[side]++));
+                paths[1-side].candidates(seen,start);
+            }
+            int late=random.nextInt(20);boolean met=false;
+            for(int tick=0;tick<120 && !met;tick++)for(int side=0;side<2;side++) {
+                if(side==1 && tick<late)continue;
+                int own=side;paths[side].ownSequence(contacts[side]+1,side==0);
+                var probe=paths[side].probe(start+tick*50_000_000L,() -> true);if(probe==null)continue;
+                var map=maps.get(side);
+                if(!map.containsKey(probe.target())) {
+                    contacts[own]++;if(random.nextInt(16)==0)next[own]++;
+                    map.put(probe.target(),next[own]++);
+                }
+                var source=new java.net.InetSocketAddress(ip[side],map.get(probe.target()));
+                Integer opened=maps.get(1-side).get(source);
+                met=opened!=null && probe.target().getPort()==opened;
+            }
+            if(!met && ++sequentialMisses>12)throw new AssertionError("Sequential routers missed each other too often");
+        }
+    }
+    private static int sequentialMisses;
 }

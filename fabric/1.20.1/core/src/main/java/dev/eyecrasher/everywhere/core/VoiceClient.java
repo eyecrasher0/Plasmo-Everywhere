@@ -88,6 +88,9 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private final DatagramSocket udp;
     private final List<NetworkDirectory.Probe> discovery;
     private final RateLimit probeBudget = new RateLimit(64, 64);
+    // Order in which this socket first contacted each destination; a sequential router assigns ports in the same order.
+    private final ConcurrentMap<InetSocketAddress,Integer> contacted=new ConcurrentHashMap<>();
+    private final AtomicInteger contacts=new AtomicInteger();
     private record StunCheck(byte[] nonce, long at) {}
     private record Mapping(InetSocketAddress endpoint, long at) {}
     private final Map<InetSocketAddress,StunCheck> stunChecks = new ConcurrentHashMap<>();
@@ -745,7 +748,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     }
     private void networkChanged() {
         if(ended.get())return;
-        long now=System.nanoTime();reachability.changed();mappings.clear();tcpMappings.clear();stunChecks.clear();
+        long now=System.nanoTime();reachability.changed();mappings.clear();tcpMappings.clear();stunChecks.clear();contacted.clear();
         lastStun=0;advertisedCandidates="";lastTcpDiscovery=0;
         peers.values().forEach(peer -> peer.path.networkChanged(now));
         if(tcp!=null)tcp.networkChanged();
@@ -841,6 +844,7 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
                 if (!check.isEmpty()) Collections.rotate(check, probeCursor++ % check.size());
                 for (Peer p : check) {
                     if(udp!=null && !udp.isClosed()) {
+                        p.path.ownSequence(sequenceIndex(now),session.compareTo(p.session)>0);
                         DirectPath.Probe probe = p.path.probe(now, probeBudget::take,target -> reachability.permits(target,now));
                         if (probe != null) {
                             boolean sent=sendUdp(p.crypto.seal(Wire.PING, probe.nonce()).encode(), probe.target());
@@ -948,8 +952,21 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
     private boolean sendUdp(byte[] bytes, InetSocketAddress target) {
         if (udp == null || target == null || ended.get()) return false;
         if(!reachability.permits(target,System.nanoTime()))return false;
+        if(contacted.size()<4096)contacted.computeIfAbsent(target,ignored -> contacts.getAndIncrement());
         try { udp.send(new DatagramPacket(bytes, bytes.length, target));udpSent.increment(); return true; }
         catch (IOException error) { reachability.failed(target,error,System.nanoTime());udpSendFailures.increment();udpFailure(ConnectionTrace.Stage.UDP_SEND,error,target);return false; }
+    }
+    /** Position of the next new destination after the newest port our router was seen to assign; 0 if ports are not sequential. */
+    private int sequenceIndex(long now) {
+        SortedSet<Integer> ports=new TreeSet<>();InetSocketAddress newest=null;int highest=0;
+        for(var entry:mappings.entrySet()) {
+            Mapping mapping=entry.getValue();
+            if(now-mapping.at>=TimeUnit.SECONDS.toNanos(30) || !(mapping.endpoint.getAddress() instanceof Inet4Address))continue;
+            ports.add(mapping.endpoint.getPort());
+            if(mapping.endpoint.getPort()>highest) { highest=mapping.endpoint.getPort();newest=entry.getKey(); }
+        }
+        Integer order=newest==null?null:contacted.get(newest);
+        return order==null || !PortPrediction.sequential(ports)?0:contacts.get()-order;
     }
     private void candidate(UUID peer,InetSocketAddress endpoint,Tag transport) {
         trace.network(traceAttempt,ConnectionTrace.Stage.PEER_CANDIDATE,ConnectionTrace.Result.READY,0,null,
@@ -1048,7 +1065,11 @@ public final class VoiceClient implements AutoCloseable, WebSocket.Listener {
             CompletableFuture<?> goodbye;
             try { goodbye=socket.sendClose(WebSocket.NORMAL_CLOSURE,reason.startsWith("Refreshing")?"renewed":""); }
             catch(RuntimeException unavailable) { goodbye=CompletableFuture.completedFuture(null); }
-            goodbye.orTimeout(1,TimeUnit.SECONDS).whenComplete((sent,error) -> daemon(finish,"everywhere-close").start());
+            goodbye.orTimeout(1,TimeUnit.SECONDS).whenComplete((sent,error) -> daemon(() -> {
+                // An immediate abort resets the connection and can discard the close frame still in flight.
+                try { if(error==null)Thread.sleep(300); } catch(InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                finish.run();
+            },"everywhere-close").start());
         } else finish.run();
         listener.closed(reason);
     }

@@ -717,7 +717,9 @@ public final class RelayServer extends WebSocketServer implements AutoCloseable 
     }
     private void send(Session s, JsonObject message) {
         if(s.closeRequested)return;
-        if (s.ws.isOpen() && queued(s.ws) < MAX_CONTROL_QUEUE) s.ws.send(Wire.GSON.toJson(message));
+        // Already closing: onClose, or the next expiry pass, removes it with its real reason.
+        if(!s.ws.isOpen())return;
+        if (queued(s.ws) < MAX_CONTROL_QUEUE) s.ws.send(Wire.GSON.toJson(message));
         else { controlQueueDrops++; requestClose(s.ws,1008,"Slow connection"); }
     }
     private void describeIdentity(Session recipient,UUID session,UUID player,String name,String room,String key,boolean verified,JsonObject proof) {

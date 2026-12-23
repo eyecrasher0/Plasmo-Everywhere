@@ -39,13 +39,19 @@ final class DirectPath {
     private int predictionCursor, predictionTries;
     private long predictionAt, predictionCheckAt, predictedChecks, predictedReplies;
     private boolean predictionChecked, wasActive;
+    // Two sequential routers: our Nth new destination leaves from our Nth port, so it is aimed at the peer's
+    // Nth port. The peer does the same and the attempts meet even if they start at different moments.
+    private static final int[] SHIFTS={0,1,2,3,0,1,2,4,1,3,5,2};
+    private PortPrediction.Sequence sequence;
+    private int ownIndex;
+    private boolean shifting;
 
     synchronized void candidates(Collection<InetSocketAddress> endpoints, long now) {
         Set<InetSocketAddress> next = new LinkedHashSet<>(endpoints);
         if (next.size() > 5) throw new IllegalArgumentException("Candidate limit");
         if (next.equals(announced)) return;
         announced = Set.copyOf(next); startedAt = now; explored = false; evaluated = false;
-        predictions=PortPrediction.candidates(next); restart(now);
+        predictions=PortPrediction.candidates(next); sequence=PortPrediction.sequence(next); restart(now);
         if (learned != null && !permits(learned, now)) learned = null;
         if (selected != null && !permits(selected, now)) selected = null;
         if (selected != null && !announced.contains(selected)) learned = selected;
@@ -53,6 +59,14 @@ final class DirectPath {
         next.forEach(e -> candidates.computeIfAbsent(e, ignored -> new Candidate()));
         pending.entrySet().removeIf(e -> !permits(e.getValue().target, now));
         trim();
+    }
+
+    /** index: position of our next new destination in our own router's sequence, or 0 if it is not sequential. */
+    synchronized void ownSequence(int index, boolean varyShift) { ownIndex=index; shifting=varyShift; }
+    private InetSocketAddress meetingPoint() {
+        if(sequence==null || ownIndex<1)return null;
+        // One side absorbs ports taken by other devices behind either router; both shifting would never settle.
+        return sequence.at(ownIndex+(shifting?SHIFTS[predictionTries%SHIFTS.length]:0));
     }
 
     synchronized void networkChanged(long now) {
@@ -211,7 +225,9 @@ final class DirectPath {
         boolean predicted=false;
         if(target==null && active==null && !predictions.isEmpty() && now>=predictionAt
                 && (!predictionChecked || now-predictionCheckAt>=TimeUnit.MILLISECONDS.toNanos(100))) {
-            for(int n=0;n<predictions.size();n++) {
+            InetSocketAddress meeting=meetingPoint();
+            if(meeting!=null && reachable.test(meeting)) { target=meeting;predicted=true; }
+            else for(int n=0;n<predictions.size();n++) {
                 var candidate=predictions.get((predictionCursor+n)%predictions.size());
                 if(reachable.test(candidate)){target=candidate;predicted=true;break;}
             }
